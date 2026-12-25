@@ -1,0 +1,333 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
+import CommissionRule from "../models/commissionRule.model.js";
+import CommissionLedger from "../models/commissionLedger.model.js";
+import Affiliate from "../models/affiliate.model.js";
+import User from "../models/user.model.js";
+import Purchase from "../models/purchase.model.js";
+import Transaction from "../models/transaction.model.js";
+import AttributedSale from "../models/attributedSale.model.js";
+import Product from "../models/product.model.js";
+import Vendor from "../models/vendor.model.js";
+
+export const toBasisPoints = (percentage) => {
+  if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
+    throw new Error("Invalid commission percentage.");
+  }
+  const text = percentage.toFixed(2);
+  const [whole, fraction = ""] = text.split(".");
+  const basisPoints =
+    BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
+  return Number(basisPoints);
+};
+
+export const calculateCommissionMinorUnits = ({
+  saleAmount,
+  percentage,
+}) => {
+  if (!Number.isSafeInteger(saleAmount) || saleAmount < 0) {
+    throw new Error("Invalid sale amount.");
+  }
+  const basisPoints = toBasisPoints(percentage);
+  const amount = (BigInt(saleAmount) * BigInt(basisPoints)) / 10000n;
+  if (amount > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Commission amount exceeds safe integer range.");
+  }
+  return Number(amount);
+};
+
+export const purchaseAmountToMinorUnits = (amount, currency = "NGN") => {
+  if (currency !== "NGN") {
+    throw new Error("Unsupported commission currency.");
+  }
+  const text = Number(amount).toFixed(2);
+  if (!/^\d+\.\d{2}$/.test(text)) {
+    throw new Error("Invalid sale amount.");
+  }
+  const [naira, kobo] = text.split(".");
+  const value = BigInt(naira) * 100n + BigInt(kobo);
+  if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Invalid sale amount.");
+  }
+  return Number(value);
+};
+
+export const generateCommissionReference = (saleId, beneficiaryId, role) =>
+  `COM-${saleId}-${beneficiaryId}-${role}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+
+export const calculateAttributedSaleCommissions = async ({
+  attributedSaleId,
+}) => {
+  if (!mongoose.isValidObjectId(attributedSaleId)) {
+    throw new Error("Invalid attributed sale ID.");
+  }
+
+  const sale = await AttributedSale.findById(attributedSaleId);
+  if (!sale || sale.status !== "successful") {
+    return { created: 0, reason: "Attribution is not successful." };
+  }
+
+  const purchase = await Purchase.findById(sale.purchase);
+  const transaction = await Transaction.findById(sale.transaction);
+  if (
+    !purchase ||
+    purchase.status !== "verified" ||
+    !transaction ||
+    transaction.status !== "success" ||
+    String(transaction.purchase) !== String(purchase._id)
+  ) {
+    return { created: 0, reason: "Purchase or transaction is not verified." };
+  }
+
+  if (
+    String(transaction.customer) !== String(purchase.customer) ||
+    String(transaction.product) !== String(purchase.product) ||
+    String(transaction.vendor) !== String(purchase.vendor) ||
+    String(transaction.currency).toUpperCase() !==
+      String(purchase.currency).toUpperCase()
+  ) {
+    return { created: 0, reason: "Transaction and purchase mismatch." };
+  }
+
+  if (
+    Number(transaction.amount) !==
+    purchaseAmountToMinorUnits(purchase.amount, purchase.currency)
+  ) {
+    return { created: 0, reason: "Transaction amount mismatch." };
+  }
+
+  if (
+    String(sale.purchase) !== String(purchase._id) ||
+    Number(sale.amount) !== Number(purchase.amount) ||
+    String(sale.currency).toUpperCase() !==
+      String(purchase.currency).toUpperCase()
+  ) {
+    return { created: 0, reason: "Attributed sale mismatch." };
+  }
+
+  const saleAmount = purchaseAmountToMinorUnits(
+    purchase.amount,
+    purchase.currency
+  );
+  const existing = await CommissionLedger.findOne({
+    attributedSale: sale._id,
+  });
+  if (existing) {
+    return { created: 0, reason: "Commission ledger already exists." };
+  }
+
+  const beneficiaries = [];
+  const beneficiaryMap = new Map();
+  const addBeneficiary = (role, affiliate, user) => {
+    if (!affiliate && role !== "platform" && role !== "vendor") return;
+    const key =
+      role === "platform"
+        ? "platform"
+        : role === "vendor"
+          ? `vendor:${user?._id || "none"}`
+          : `affiliate:${affiliate?._id}:${role}`;
+    if (beneficiaryMap.has(key)) return;
+    beneficiaryMap.set(key, true);
+    beneficiaries.push({ role, affiliate, user });
+  };
+
+  const direct = await Affiliate.findById(sale.affiliate)
+    .populate("user", "_id status")
+    .select("+successfulSalesCount");
+  if (
+    direct?.user?.status === "active" &&
+    direct.role === sale.directRole
+  ) {
+    addBeneficiary(sale.directRole, direct, direct.user);
+  }
+  if (
+    sale.directRole === "sub_affiliate" &&
+    (!sale.mainAffiliate ||
+      String(direct?.sponsor || "") !== String(sale.mainAffiliate))
+  ) {
+    return { created: 0, reason: "Sub-affiliate hierarchy mismatch." };
+  }
+  if (
+    sale.directRole === "third_party_affiliate" &&
+    (
+      !sale.mainAffiliate ||
+      !sale.subAffiliate ||
+      String(direct?.sponsor || "") !== String(sale.subAffiliate) ||
+      String(direct?.mainAffiliate || "") !== String(sale.mainAffiliate)
+    )
+  ) {
+    return { created: 0, reason: "Third-party hierarchy mismatch." };
+  }
+  if (sale.mainAffiliate) {
+    const main = await Affiliate.findById(sale.mainAffiliate)
+      .populate("user", "_id status");
+    if (
+      main?.user?.status === "active" &&
+      main.role === "main_affiliate"
+    ) {
+      addBeneficiary("main_affiliate", main, main.user);
+    }
+  }
+  if (
+    sale.subAffiliate &&
+    String(sale.subAffiliate) !== String(sale.affiliate)
+  ) {
+    const sub = await Affiliate.findById(sale.subAffiliate)
+      .populate("user", "_id status");
+    if (
+      sub?.user?.status === "active" &&
+      sub.role === "sub_affiliate"
+    ) {
+      addBeneficiary("sub_affiliate", sub, sub.user);
+    }
+  }
+
+  const product = await Product.findById(purchase.product).select("vendor");
+  if (product?.vendor) {
+    const vendor = await Vendor.findById(product.vendor).populate("user", "_id status");
+    if (vendor?.user?.status === "active") {
+      addBeneficiary("vendor", null, vendor.user);
+    }
+  }
+
+  for (const rule of await CommissionRule.find({
+    saleAffiliateRole: sale.directRole,
+    beneficiaryRole: "platform",
+    isActive: true,
+    effectiveAt: { $lte: new Date() },
+  }).sort({ effectiveAt: -1, version: -1 })) {
+    if (rule.beneficiaryUser) {
+      const platformUser = await User.findById(rule.beneficiaryUser)
+        .select("_id status");
+      if (platformUser?.status === "active") {
+        addBeneficiary("platform", null, platformUser);
+      }
+    }
+  }
+
+  if (beneficiaries.length === 0) {
+    return { created: 0, reason: "No eligible beneficiaries." };
+  }
+
+  if (
+    sale.directRole === "sub_affiliate" &&
+    (!sale.mainAffiliate || !sale.subAffiliate)
+  ) {
+    return { created: 0, reason: "Sub-affiliate hierarchy snapshot is incomplete." };
+  }
+  if (
+    sale.directRole === "third_party_affiliate" &&
+    (!sale.mainAffiliate || !sale.subAffiliate)
+  ) {
+    return {
+      created: 0,
+      reason: "Third-party hierarchy snapshot is incomplete.",
+    };
+  }
+
+  const uniqueRoles = [...new Set(beneficiaries.map((item) => item.role))];
+  const requiredRoleSet = new Set(["platform", "vendor", ...uniqueRoles]);
+  const requiredRoles = [...new Set(requiredRoleSet)];
+
+  const rules = await CommissionRule.find({
+    saleAffiliateRole: sale.directRole,
+    beneficiaryRole: { $in: requiredRoles },
+    isActive: true,
+    basis: { $ne: "unconfirmed" },
+    effectiveAt: { $lte: new Date() },
+  }).sort({ effectiveAt: -1, version: -1 });
+
+  const groupedRules = new Map();
+  for (const rule of rules) {
+    groupedRules.set(
+      `${rule.beneficiaryRole}:${rule.beneficiaryAffiliate || ""}:${rule.beneficiaryUser || ""}`,
+      rule
+    );
+  }
+
+  if (
+    requiredRoles.some((role) =>
+      ![...groupedRules.values()].some(
+        (rule) =>
+          rule.beneficiaryRole === role &&
+          (role === "platform" || role === "vendor"
+            ? !rule.beneficiaryAffiliate
+            : true)
+      )
+    )
+  ) {
+    return {
+      created: 0,
+      reason: "Required active commission rules are missing.",
+    };
+  }
+
+  const now = new Date();
+  let totalPercentage = 0;
+  const ledgerEntries = [];
+  for (const beneficiary of beneficiaries) {
+    const ruleKey = `${beneficiary.role}:${beneficiary.affiliate?._id || ""}:${beneficiary.user?._id || ""}`;
+    let rule = groupedRules.get(ruleKey);
+    if (!rule) {
+      rule =
+        groupedRules.get(`${beneficiary.role}:::`) ||
+        [...groupedRules.values()].find(
+          (candidate) =>
+            candidate.beneficiaryRole === beneficiary.role &&
+            (!candidate.beneficiaryAffiliate ||
+              String(candidate.beneficiaryAffiliate) ===
+                String(beneficiary.affiliate?._id || "")) &&
+            (!candidate.beneficiaryUser ||
+              String(candidate.beneficiaryUser) ===
+                String(beneficiary.user?._id || ""))
+        );
+    }
+    if (!rule || rule.effectiveAt > now) continue;
+
+    totalPercentage += rule.percentage;
+    const commissionAmount = calculateCommissionMinorUnits({
+      saleAmount,
+      percentage: rule.percentage,
+    });
+
+    ledgerEntries.push({
+      ledgerReference: generateCommissionReference(
+        sale._id,
+        beneficiary.user._id,
+        beneficiary.role
+      ),
+      attributedSale: sale._id,
+      purchase: purchase._id,
+      transaction: transaction._id,
+      beneficiaryUser: beneficiary.user._id,
+      beneficiaryAffiliate: beneficiary.affiliate?._id || null,
+      beneficiaryRole: beneficiary.role,
+      commissionRule: rule._id,
+      ruleVersion: rule.version,
+      saleAmount,
+      commissionPercentage: rule.percentage,
+      commissionAmount,
+      currency: purchase.currency,
+      status: "pending",
+      description: "Commission awaiting approval.",
+    });
+  }
+
+  if (
+    totalPercentage > 100 ||
+    ledgerEntries.length !== uniqueRoles.length
+  ) {
+    return { created: 0, reason: "Commission distribution is invalid." };
+  }
+
+  try {
+    await CommissionLedger.insertMany(ledgerEntries, { ordered: false });
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+  }
+
+  const created = await CommissionLedger.countDocuments({
+    attributedSale: sale._id,
+  });
+  return { created, reason: created ? null : "No ledger entries created." };
+};
