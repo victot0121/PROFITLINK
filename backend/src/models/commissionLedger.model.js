@@ -97,6 +97,12 @@ const commissionLedgerSchema = new mongoose.Schema(
       maxlength: 100,
       default: null,
     },
+    withdrawalLockVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+      select: false,
+    },
   },
   { timestamps: true }
 );

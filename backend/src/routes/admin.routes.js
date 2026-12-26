@@ -26,6 +26,17 @@ import {
   getAdminCommissionSummary,
 } from "../controllers/commission.controller.js";
 import { reconcileAttributedSales } from "../controllers/commission.controller.js";
+import {
+  approveWithdrawal,
+  getAdminPayoutHistory,
+  getAdminWithdrawalById,
+  getAdminWithdrawalSummary,
+  getAdminWithdrawals,
+  processWithdrawal,
+  recordWithdrawalFailure,
+  recordWithdrawalPayout,
+  rejectWithdrawal,
+} from "../controllers/withdrawal.controller.js";
 
 const router = express.Router();
 
@@ -133,6 +144,69 @@ router.post(
   protect,
   authorizeRoles("admin"),
   reconcileAttributedSales
+);
+
+router.get(
+  "/withdrawals",
+  protect,
+  authorizeRoles("admin"),
+  getAdminWithdrawals
+);
+
+router.get(
+  "/withdrawals/summary",
+  protect,
+  authorizeRoles("admin"),
+  getAdminWithdrawalSummary
+);
+
+router.get(
+  "/withdrawals/payouts",
+  protect,
+  authorizeRoles("admin"),
+  getAdminPayoutHistory
+);
+
+router.get(
+  "/withdrawals/:id",
+  protect,
+  authorizeRoles("admin"),
+  getAdminWithdrawalById
+);
+
+router.patch(
+  "/withdrawals/:id/approve",
+  protect,
+  authorizeRoles("admin"),
+  approveWithdrawal
+);
+
+router.patch(
+  "/withdrawals/:id/reject",
+  protect,
+  authorizeRoles("admin"),
+  rejectWithdrawal
+);
+
+router.patch(
+  "/withdrawals/:id/processing",
+  protect,
+  authorizeRoles("admin"),
+  processWithdrawal
+);
+
+router.patch(
+  "/withdrawals/:id/paid",
+  protect,
+  authorizeRoles("admin"),
+  recordWithdrawalPayout
+);
+
+router.patch(
+  "/withdrawals/:id/failed",
+  protect,
+  authorizeRoles("admin"),
+  recordWithdrawalFailure
 );
 
 export default router;

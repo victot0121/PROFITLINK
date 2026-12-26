@@ -21,6 +21,7 @@ import webhookRoutes from "./routes/webhook.routes.js";
 import affiliateRoutes from "./routes/affiliate.routes.js";
 import referralRoutes from "./routes/referral.routes.js";
 import commissionRoutes from "./routes/commission.routes.js";
+import withdrawalRoutes from "./routes/withdrawal.routes.js";
 
 const app = express()
 
@@ -83,6 +84,7 @@ app.use("/api/webhooks", webhookRoutes);
 app.use("/api/affiliates", affiliateRoutes);
 app.use("/api/referrals", referralRoutes);
 app.use("/api/commissions", commissionRoutes);
+app.use("/api/withdrawals", withdrawalRoutes);
 
 // Error handling
 app.use(notFound);
