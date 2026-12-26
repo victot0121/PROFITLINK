@@ -20,6 +20,11 @@ const transactionSchema = new mongoose.Schema(
     verifiedAt: { type: Date, default: null },
     failureReason: { type: String, trim: true, maxlength: 1000, default: null },
     refundedAmount: { type: Number, default: 0, min: 0 },
+    processedRefundIds: {
+      type: [String],
+      default: [],
+      select: false,
+    },
     refundStatus: {
       type: String,
       enum: ["none", "partial", "full"],

@@ -2,6 +2,13 @@
 import mongoose from "mongoose";
 import User from "../models/user.model.js";
 import Vendor from "../models/vendor.model.js";
+import Affiliate from "../models/affiliate.model.js";
+import {
+  AdminAuditError,
+  lockFinancialAccountsForUser,
+  withAdminAuditTransaction,
+} from "../services/admin-audit.service.js";
+import { revokeUserSessionsInTransaction } from "../services/session.service.js";
 import {
   vendorRegistrationSchema,
   vendorProfileUpdateSchema,
@@ -224,50 +231,105 @@ export const reviewVendor = async (req, res, next) => {
       });
     }
 
-    const vendor = await Vendor.findById(req.params.id);
+    const reviewedVendor = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "vendor.status_changed",
+      reason: parsed.data.rejectionReason || "",
+      mutate: async (session) => {
+        const vendor = await Vendor.findById(req.params.id).session(session);
+        if (!vendor) {
+          throw new AdminAuditError(404, "Vendor not found.");
+        }
+        if (vendor.status === parsed.data.status) {
+          throw new AdminAuditError(409, `Vendor is already ${vendor.status}.`);
+        }
+        const user = vendor.user
+          ? await User.findById(vendor.user).session(session)
+          : null;
+        if (!user) {
+          throw new AdminAuditError(409, "Vendor account no longer exists.");
+        }
+        if (user.role === "admin") {
+          throw new AdminAuditError(409, "Administrator roles cannot be changed through vendor review.");
+        }
+        const affiliate = await Affiliate.findOne({ user: user._id }).session(session);
+        if (
+          user.status === "suspended" &&
+          parsed.data.status !== "approved" &&
+          parsed.data.status !== "rejected"
+        ) {
+          throw new AdminAuditError(
+            409,
+            "Reactivate the user account before changing vendor status."
+          );
+        }
+        await lockFinancialAccountsForUser(user._id, session);
+        const previousValue = {
+          userStatus: user.status,
+          userRole: user.role,
+          vendorStatus: vendor.status,
+          affiliateStatus: affiliate?.status || null,
+        };
+        let revokedSessionCount = 0;
 
-    if (!vendor) {
-      return res.status(404).json({
-        success: false,
-        message: "Vendor not found.",
-      });
-    }
+        vendor.status = parsed.data.status;
+        vendor.rejectionReason =
+          parsed.data.status === "rejected"
+            ? parsed.data.rejectionReason
+            : "";
+        vendor.reviewedBy = req.user._id;
+        vendor.reviewedAt = new Date();
 
-    vendor.status = parsed.data.status;
-    vendor.rejectionReason =
-      parsed.data.status === "rejected"
-        ? parsed.data.rejectionReason
-        : "";
-
-    vendor.reviewedBy = req.user._id;
-    vendor.reviewedAt = new Date();
-
-    await vendor.save();
-
-    if (vendor.user) {
-      const user = await User.findById(vendor.user);
-
-      if (user) {
         if (parsed.data.status === "approved") {
           user.role = "vendor";
           user.status = "active";
         } else if (parsed.data.status === "rejected") {
           user.role = "customer";
           user.status = "active";
-        } else if (parsed.data.status === "suspended") {
+        } else {
+          ({ revokedSessionCount } = await revokeUserSessionsInTransaction(
+            user._id,
+            "account_suspended",
+            session
+          ));
           user.status = "suspended";
+          if (affiliate) affiliate.status = "suspended";
         }
 
-        await user.save();
-      }
-    }
+        await vendor.save({ session });
+        await user.save({ session });
+        if (affiliate) await affiliate.save({ session });
+        return {
+          targetUser: user._id,
+          targetAffiliate: affiliate?._id,
+          targetVendor: vendor._id,
+          previousValue,
+          newValue: {
+            userStatus: user.status,
+            userRole: user.role,
+            vendorStatus: vendor.status,
+            affiliateStatus: affiliate?.status || null,
+            ...(parsed.data.status === "suspended"
+              ? { revokedSessionCount }
+              : {}),
+          },
+          response: vendor,
+        };
+      },
+    });
 
     return res.status(200).json({
       success: true,
       message: `Vendor ${parsed.data.status} successfully.`,
-      data: { vendor },
+      data: { vendor: reviewedVendor },
     });
   } catch (error) {
+    if (error instanceof AdminAuditError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     next(error);
   }
 };

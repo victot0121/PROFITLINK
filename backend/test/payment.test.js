@@ -22,6 +22,7 @@ import Purchase from "../src/models/purchase.model.js";
 import Download from "../src/models/download.model.js";
 import Transaction from "../src/models/transaction.model.js";
 import WebhookEvent from "../src/models/webhook-event.model.js";
+import VendorEarning from "../src/models/vendorEarning.model.js";
 import {
   verifyPaystackWebhookSignature,
   initializePaystackTransaction,
@@ -167,6 +168,7 @@ before(async () => {
 
   await mongoose.connect(testUri);
   await Transaction.deleteMany({});
+  await VendorEarning.collection.deleteMany({});
   await WebhookEvent.deleteMany({});
   await Download.deleteMany({});
   await Purchase.deleteMany({});
@@ -276,6 +278,7 @@ after(async () => {
   if (gatewayServer) await new Promise((resolve) => gatewayServer.close(resolve));
   await mongoose.connect(testUri).catch(() => {});
   await Transaction.deleteMany({});
+  await VendorEarning.collection.deleteMany({});
   await WebhookEvent.deleteMany({});
   await Download.deleteMany({});
   await Purchase.deleteMany({});
@@ -400,6 +403,12 @@ test("successful Paystack verification marks transaction and purchase successful
   assert.equal(purchase.status, "verified");
   assert.ok(transaction.paidAt);
   assert.ok(transaction.verifiedAt);
+  const earning = await VendorEarning.findOne({
+    transaction: transaction._id,
+    kind: "sale_gross",
+  });
+  assert.equal(earning.amountKobo, transaction.amount);
+  assert.equal(String(earning.vendor), String(fixtures.vendor._id));
 });
 
 test("failed Paystack verification does not verify purchase", async () => {
@@ -606,32 +615,75 @@ test("duplicate webhook events are processed once", async () => {
     eventId: `charge.success:${fixtures.transaction.providerReference}`,
   });
   assert.equal(events, 1);
+  assert.equal(
+    await VendorEarning.countDocuments({
+      transaction: fixtures.transaction._id,
+      kind: "sale_gross",
+    }),
+    1
+  );
 });
 
 test("refund webhook revokes purchase download", async () => {
-  const raw = JSON.stringify({
-    event: "refund.processed",
-    data: {
-      reference: fixtures.transaction.providerReference,
-      id: 9001,
-      amount: fixtures.transaction.amount,
-    },
-  });
-  const signature = createNewSignatureHeader(
-    raw,
-    "test-paystack-webhook-secret"
-  );
-  const response = await fetch(`${appUrl}/api/webhooks/paystack`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "paystack-signature": signature,
-    },
-    body: raw,
-  });
-  assert.equal(response.status, 200);
-  const purchase = await Purchase.findById(fixtures.purchase._id);
+  const postRefund = async (id, amount) => {
+    const raw = JSON.stringify({
+      event: "refund.processed",
+      data: {
+        reference: fixtures.transaction.providerReference,
+        id,
+        amount,
+      },
+    });
+    return fetch(`${appUrl}/api/webhooks/paystack`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "paystack-signature": createNewSignatureHeader(
+          raw,
+          "test-paystack-webhook-secret"
+        ),
+      },
+      body: raw,
+    });
+  };
+  const partialAmount = 100000;
+  const partial = await postRefund(9000, partialAmount);
+  assert.equal(partial.status, 200);
+  let transaction = await Transaction.findById(fixtures.transaction._id);
+  let purchase = await Purchase.findById(fixtures.purchase._id);
+  assert.equal(transaction.refundedAmount, partialAmount);
+  assert.equal(transaction.refundStatus, "partial");
+  assert.equal(purchase.status, "verified");
+
+  const duplicatePartial = await postRefund(9000, partialAmount);
+  assert.equal(duplicatePartial.status, 200);
+  transaction = await Transaction.findById(fixtures.transaction._id);
+  assert.equal(transaction.refundedAmount, partialAmount);
+
+  const full = await postRefund(9001, fixtures.transaction.amount - partialAmount);
+  assert.equal(full.status, 200);
+  transaction = await Transaction.findById(fixtures.transaction._id);
+  purchase = await Purchase.findById(fixtures.purchase._id);
+  assert.equal(transaction.refundedAmount, fixtures.transaction.amount);
+  assert.equal(transaction.refundStatus, "full");
   assert.equal(purchase.status, "refunded");
+  assert.equal(
+    await WebhookEvent.countDocuments({
+      eventId: `refund.processed:${fixtures.transaction.providerReference}:9000`,
+    }),
+    1
+  );
+  assert.equal((await postRefund(
+    9001,
+    fixtures.transaction.amount - partialAmount
+  )).status, 200);
+  assert.equal(
+    await VendorEarning.countDocuments({
+      transaction: fixtures.transaction._id,
+      kind: "refund_reversal",
+    }),
+    1
+  );
 });
 
 test("legacy Paystack signature succeeds with exact raw body", () => {

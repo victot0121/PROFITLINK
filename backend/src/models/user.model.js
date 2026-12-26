@@ -57,6 +57,46 @@ const userSchema = new mongoose.Schema({
       type: Boolean,
       default: false,
     },
+    emailVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    emailVerificationTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    emailVerificationExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    emailVerificationSentAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    passwordResetTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    passwordResetSentAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    authTokenVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+      select: false,
+    },
 
     lastLoginAt: {
       type: Date,
@@ -82,6 +122,9 @@ userSchema.pre("save", async function () {
 userSchema.methods.comparePassword = async function (enteredPassword) {
   return bcrypt.compare(enteredPassword, this.password);
 };
+
+userSchema.index({ emailVerificationTokenHash: 1 });
+userSchema.index({ passwordResetTokenHash: 1 });
 
 const User = mongoose.model("User", userSchema);
 

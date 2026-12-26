@@ -11,8 +11,10 @@ export const sponsorRegistrationSchema = z.object({
 
 export const affiliateStatusSchema = z.object({
   status: z.enum(["pending", "approved", "rejected", "suspended"]),
+  reason: z.string().trim().max(1000).optional(),
 }).strict();
 
 export const independenceStatusSchema = z.object({
   status: z.enum(["approved", "rejected"]),
+  reason: z.string().trim().max(1000).optional(),
 }).strict();

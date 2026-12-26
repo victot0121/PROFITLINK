@@ -11,6 +11,15 @@ import {
   calculateIndependenceEligibility,
 } from "../services/affiliate.service.js";
 import AttributedSale from "../models/attributedSale.model.js";
+import ReferralVisit from "../models/referralVisit.model.js";
+import Purchase from "../models/purchase.model.js";
+import Vendor from "../models/vendor.model.js";
+import {
+  AdminAuditError,
+  lockFinancialAccountsForUser,
+  withAdminAuditTransaction,
+} from "../services/admin-audit.service.js";
+import { revokeUserSessionsInTransaction } from "../services/session.service.js";
 
 const publicProfile = (affiliate) => ({
   id: affiliate._id,
@@ -336,9 +345,13 @@ export const getAffiliateByReferralCode = async (req, res, next) => {
     const affiliate = await Affiliate.findOne({
       referralCode: String(req.params.referralCode || "").toUpperCase(),
       status: "approved",
-    }).populate("user", "firstName lastName");
+    }).populate("user", "firstName lastName role status");
 
-    if (!affiliate) {
+    if (
+      !affiliate ||
+      affiliate.user?.status !== "active" ||
+      affiliate.user?.role !== affiliate.role
+    ) {
       return res.status(404).json({
         success: false,
         message: "Affiliate not found.",
@@ -364,13 +377,37 @@ export const getAffiliateByReferralCode = async (req, res, next) => {
 
 export const getAdminAffiliates = async (req, res, next) => {
   try {
+    if (
+      req.query.role &&
+      !["main_affiliate", "sub_affiliate", "third_party_affiliate"].includes(
+        req.query.role
+      )
+    ) {
+      return res.status(400).json({ success: false, message: "Invalid affiliate role." });
+    }
+    if (
+      req.query.status &&
+      !["pending", "approved", "rejected", "suspended"].includes(req.query.status)
+    ) {
+      return res.status(400).json({ success: false, message: "Invalid affiliate status." });
+    }
+    if (req.query.q && (typeof req.query.q !== "string" || req.query.q.length > 100)) {
+      return res.status(400).json({ success: false, message: "Invalid affiliate search." });
+    }
     const { page, limit, skip } = parsePagination(req.query);
     const filter = {};
-    if (["main_affiliate", "sub_affiliate", "third_party_affiliate"].includes(req.query.role)) {
-      filter.role = req.query.role;
-    }
-    if (["pending", "approved", "rejected", "suspended"].includes(req.query.status)) {
-      filter.status = req.query.status;
+    if (req.query.role) filter.role = req.query.role;
+    if (req.query.status) filter.status = req.query.status;
+    if (req.query.q?.trim()) {
+      const search = req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const users = await User.find({
+        $or: [
+          { firstName: new RegExp(search, "i") },
+          { lastName: new RegExp(search, "i") },
+          { email: new RegExp(search, "i") },
+        ],
+      }).select("_id");
+      filter.user = { $in: users.map((user) => user._id) };
     }
 
     const [affiliates, total] = await Promise.all([
@@ -409,7 +446,101 @@ export const getAdminAffiliateById = async (req, res, next) => {
     if (!affiliate) {
       return res.status(404).json({ success: false, message: "Affiliate not found." });
     }
-    return res.status(200).json({ success: true, data: { affiliate } });
+    const [subAffiliates, thirdPartyAffiliates] = await Promise.all([
+      affiliate.role === "main_affiliate"
+        ? Affiliate.find({ sponsor: affiliate._id, role: "sub_affiliate" })
+            .select("user role referralCode status sponsor mainAffiliate independenceStatus registeredAt")
+            .populate("user", "firstName lastName email status")
+            .sort({ createdAt: -1 })
+            .limit(100)
+        : [],
+      affiliate.role === "main_affiliate"
+        ? Affiliate.find({
+            mainAffiliate: affiliate._id,
+            role: "third_party_affiliate",
+          })
+            .select("user role referralCode status sponsor mainAffiliate independenceStatus registeredAt")
+            .populate("user", "firstName lastName email status")
+            .sort({ createdAt: -1 })
+            .limit(100)
+        : affiliate.role === "sub_affiliate"
+          ? Affiliate.find({ sponsor: affiliate._id, role: "third_party_affiliate" })
+              .select("user role referralCode status sponsor mainAffiliate independenceStatus registeredAt")
+              .populate("user", "firstName lastName email status")
+              .sort({ createdAt: -1 })
+              .limit(100)
+          : [],
+    ]);
+    return res.status(200).json({
+      success: true,
+      data: {
+        affiliate,
+        hierarchy: { subAffiliates, thirdPartyAffiliates },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAdminAffiliatePerformance = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid affiliate ID." });
+    }
+    const affiliate = await Affiliate.findById(req.params.id)
+      .populate("user", "firstName lastName email role status")
+      .populate("sponsor", "role referralCode status")
+      .populate("mainAffiliate", "role referralCode status");
+    if (!affiliate) {
+      return res.status(404).json({ success: false, message: "Affiliate not found." });
+    }
+    const [salesByStatus, visitsByStatus, pendingPurchases] = await Promise.all([
+      AttributedSale.aggregate([
+        { $match: { affiliate: affiliate._id } },
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]),
+      ReferralVisit.aggregate([
+        { $match: { affiliate: affiliate._id } },
+        { $group: { _id: "$attributionStatus", count: { $sum: 1 } } },
+      ]),
+      Purchase.countDocuments({
+        "attribution.affiliate": affiliate._id,
+        status: "pending",
+      }),
+    ]);
+    const attributedSales = Object.fromEntries(
+      salesByStatus.map(({ _id, count }) => [_id, count])
+    );
+    const successfulSalesCount = attributedSales.successful || 0;
+    return res.status(200).json({
+      success: true,
+      data: {
+        affiliate: {
+          id: affiliate._id,
+          role: affiliate.role,
+          status: affiliate.status,
+          referralCode: affiliate.referralCode,
+          user: affiliate.user,
+          sponsor: affiliate.sponsor,
+          mainAffiliate: affiliate.mainAffiliate,
+          independenceStatus: affiliate.independenceStatus,
+          independenceEligible: calculateIndependenceEligibility(
+            affiliate.role,
+            successfulSalesCount
+          ),
+          isIndependent: affiliate.isIndependent,
+        },
+        performance: {
+          successfulSalesCount,
+          attributedSales,
+          referralVisits: Object.fromEntries(
+            visitsByStatus.map(({ _id, count }) => [_id, count])
+          ),
+          pendingPurchases,
+        },
+      },
+    });
   } catch (error) {
     next(error);
   }
@@ -428,33 +559,100 @@ export const updateAffiliateStatus = async (req, res, next) => {
       });
     }
 
-    const affiliate = await Affiliate.findById(req.params.id);
-    if (!affiliate) {
-      return res.status(404).json({ success: false, message: "Affiliate not found." });
-    }
+    const updatedAffiliate = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "affiliate.status_changed",
+      reason: parsed.data.reason,
+      mutate: async (session) => {
+        const affiliate = await Affiliate.findById(req.params.id).session(session);
+        if (!affiliate) {
+          throw new AdminAuditError(404, "Affiliate not found.");
+        }
+        if (affiliate.status === parsed.data.status) {
+          throw new AdminAuditError(409, `Affiliate is already ${affiliate.status}.`);
+        }
+        const user = await User.findById(affiliate.user).session(session);
+        if (!user) {
+          throw new AdminAuditError(409, "Affiliate account no longer exists.");
+        }
+        if (user.role === "admin") {
+          throw new AdminAuditError(409, "Administrator roles cannot be changed through affiliate review.");
+        }
+        if (
+          user.status === "suspended" &&
+          parsed.data.status !== "suspended"
+        ) {
+          throw new AdminAuditError(
+            409,
+            "Reactivate the user account before changing affiliate status."
+          );
+        }
+        const vendor = await Vendor.findOne({ user: user._id }).session(session);
+        await lockFinancialAccountsForUser(user._id, session);
+        const previousValue = {
+          userStatus: user.status,
+          userRole: user.role,
+          vendorStatus: vendor?.status || null,
+          affiliateStatus: affiliate.status,
+        };
+        let revokedSessionCount = 0;
 
-    affiliate.status = parsed.data.status;
-    if (parsed.data.status === "approved") {
-      affiliate.approvedAt = new Date();
-      affiliate.approvedBy = req.user._id;
-    }
-    await affiliate.save();
+        affiliate.status = parsed.data.status;
+        if (parsed.data.status === "approved") {
+          affiliate.approvedAt = new Date();
+          affiliate.approvedBy = req.user._id;
+          user.role = affiliate.role;
+          user.status = "active";
+        } else if (parsed.data.status === "rejected") {
+          user.role = "customer";
+          user.status = "active";
+        } else if (parsed.data.status === "suspended") {
+          ({ revokedSessionCount } = await revokeUserSessionsInTransaction(
+            user._id,
+            "account_suspended",
+            session
+          ));
+          user.status = "suspended";
+          if (vendor) vendor.status = "suspended";
+        } else if (parsed.data.status === "pending") {
+          user.role = affiliate.role;
+          user.status = "active";
+        }
+        await affiliate.save({ session });
+        await user.save({ session });
+        if (vendor) await vendor.save({ session });
 
-    const user = await User.findById(affiliate.user);
-    if (user) {
-      if (parsed.data.status === "approved") {
-        user.role = affiliate.role;
-      } else if (["rejected", "suspended"].includes(parsed.data.status)) {
-        user.role = "customer";
-      }
-      await user.save();
-    }
+        const newValue = {
+          userStatus: user.status,
+          userRole: user.role,
+          vendorStatus: vendor?.status || null,
+          affiliateStatus: affiliate.status,
+          ...(parsed.data.status === "suspended"
+            ? { revokedSessionCount }
+            : {}),
+        };
+        return {
+          targetUser: user._id,
+          targetAffiliate: affiliate._id,
+          targetVendor: vendor?._id,
+          previousValue,
+          newValue,
+          response: publicProfile(affiliate),
+        };
+      },
+    });
 
     return res.status(200).json({
       success: true,
-      data: { affiliate: publicProfile(affiliate) },
+      data: { affiliate: updatedAffiliate },
     });
   } catch (error) {
+    if (error instanceof AdminAuditError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     next(error);
   }
 };
@@ -472,45 +670,78 @@ export const updateAffiliateIndependence = async (req, res, next) => {
       });
     }
 
-    const affiliate = await Affiliate.findById(req.params.id)
-      .select("+successfulSalesCount");
-    if (!affiliate) {
-      return res.status(404).json({ success: false, message: "Affiliate not found." });
-    }
-    if (affiliate.status !== "approved") {
-      return res.status(409).json({
-        success: false,
-        message: "Only approved affiliates can be considered independent.",
-      });
-    }
-
-    const successfulSalesCount = await AttributedSale.countDocuments({
-      affiliate: affiliate._id,
-      status: "successful",
+    const updatedAffiliate = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "affiliate.independence_changed",
+      reason: parsed.data.reason,
+      mutate: async (session) => {
+        const current = await Affiliate.findById(req.params.id)
+          .session(session);
+        if (!current || current.status !== "approved") {
+          throw new AdminAuditError(
+            409,
+            "Only approved affiliates can be considered independent."
+          );
+        }
+        if (current.independenceStatus === parsed.data.status) {
+          throw new AdminAuditError(
+            409,
+            `Independence status is already ${current.independenceStatus}.`
+          );
+        }
+        const successfulSalesCount = await AttributedSale.countDocuments({
+          affiliate: current._id,
+          status: "successful",
+        }).session(session);
+        const eligible = calculateIndependenceEligibility(
+          current.role,
+          successfulSalesCount
+        );
+        if (!eligible && parsed.data.status === "approved") {
+          throw new AdminAuditError(
+            409,
+            "Affiliate has not reached the data-backed independence threshold."
+          );
+        }
+        const previousValue = {
+          independenceStatus: current.independenceStatus,
+          independenceEligible: current.independenceEligible,
+          isIndependent: current.isIndependent,
+        };
+        current.independenceStatus = parsed.data.status;
+        current.independenceEligible = eligible;
+        current.isIndependent = parsed.data.status === "approved";
+        current.independenceApprovedAt =
+          parsed.data.status === "approved" ? new Date() : null;
+        current.independenceApprovedBy =
+          parsed.data.status === "approved" ? req.user._id : null;
+        await current.save({ session });
+        return {
+          targetUser: current.user,
+          targetAffiliate: current._id,
+          previousValue,
+          newValue: {
+            independenceStatus: current.independenceStatus,
+            independenceEligible: current.independenceEligible,
+            isIndependent: current.isIndependent,
+            successfulSalesCount,
+          },
+          response: publicProfile(current),
+        };
+      },
     });
-    const eligible = calculateIndependenceEligibility(
-      affiliate.role,
-      successfulSalesCount
-    );
-    if (!eligible && parsed.data.status === "approved") {
-      return res.status(409).json({
-        success: false,
-        message: "Affiliate has not reached the data-backed independence threshold.",
-      });
-    }
-
-    affiliate.independenceStatus = parsed.data.status;
-    affiliate.independenceEligible = eligible;
-    affiliate.isIndependent = parsed.data.status === "approved";
-    affiliate.independenceApprovedAt = new Date();
-    affiliate.independenceApprovedBy = req.user._id;
-    await affiliate.save();
 
     return res.status(200).json({
       success: true,
-      data: { affiliate: publicProfile(affiliate) },
+      data: { affiliate: updatedAffiliate },
     });
   } catch (error) {
+    if (error instanceof AdminAuditError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     next(error);
   }
 };

@@ -132,10 +132,12 @@ export const calculateAttributedSaleCommissions = async ({
   };
 
   const direct = await Affiliate.findById(sale.affiliate)
-    .populate("user", "_id status")
+    .populate("user", "_id status role")
     .select("+successfulSalesCount");
   if (
+    direct?.status === "approved" &&
     direct?.user?.status === "active" &&
+    direct?.user?.role === sale.directRole &&
     direct.role === sale.directRole
   ) {
     addBeneficiary(sale.directRole, direct, direct.user);
@@ -160,9 +162,11 @@ export const calculateAttributedSaleCommissions = async ({
   }
   if (sale.mainAffiliate) {
     const main = await Affiliate.findById(sale.mainAffiliate)
-      .populate("user", "_id status");
+      .populate("user", "_id status role");
     if (
+      main?.status === "approved" &&
       main?.user?.status === "active" &&
+      main?.user?.role === "main_affiliate" &&
       main.role === "main_affiliate"
     ) {
       addBeneficiary("main_affiliate", main, main.user);
@@ -173,9 +177,11 @@ export const calculateAttributedSaleCommissions = async ({
     String(sale.subAffiliate) !== String(sale.affiliate)
   ) {
     const sub = await Affiliate.findById(sale.subAffiliate)
-      .populate("user", "_id status");
+      .populate("user", "_id status role");
     if (
+      sub?.status === "approved" &&
       sub?.user?.status === "active" &&
+      sub?.user?.role === "sub_affiliate" &&
       sub.role === "sub_affiliate"
     ) {
       addBeneficiary("sub_affiliate", sub, sub.user);
@@ -184,8 +190,12 @@ export const calculateAttributedSaleCommissions = async ({
 
   const product = await Product.findById(purchase.product).select("vendor");
   if (product?.vendor) {
-    const vendor = await Vendor.findById(product.vendor).populate("user", "_id status");
-    if (vendor?.user?.status === "active") {
+    const vendor = await Vendor.findById(product.vendor).populate("user", "_id status role");
+    if (
+      vendor?.status === "approved" &&
+      vendor?.user?.status === "active" &&
+      vendor?.user?.role === "vendor"
+    ) {
       addBeneficiary("vendor", null, vendor.user);
     }
   }

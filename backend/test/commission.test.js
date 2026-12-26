@@ -303,6 +303,75 @@ test("admin can create explicit test-only commission rule", async () => {
   });
 });
 
+test("suspended affiliate profiles are excluded from newly generated commissions", async () => {
+  const product = await Product.create({
+    title: "Suspension Commission Product",
+    slug: "suspension-commission-product",
+    description: "A sufficiently detailed product for the suspension test.",
+    price: 10000,
+    category: fixtures.category.name,
+    categoryRef: fixtures.category._id,
+    vendor: fixtures.vendor._id,
+    productType: "ebook",
+    status: "approved",
+  });
+  const purchase = await Purchase.create({
+    customer: fixtures.customer._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "verified",
+    downloadLimit: 5,
+  });
+  const transaction = await Transaction.create({
+    customer: fixtures.customer._id,
+    purchase: purchase._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    provider: "paystack",
+    providerReference: "PFL-COMMISSION-AFFILIATE-SUSPENDED",
+    amount: 1000000,
+    currency: "NGN",
+    status: "success",
+  });
+  const sale = await AttributedSale.create({
+    purchase: purchase._id,
+    transaction: transaction._id,
+    affiliate: fixtures.main._id,
+    customer: fixtures.customer._id,
+    directRole: "main_affiliate",
+    mainAffiliate: fixtures.main._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "successful",
+    verifiedAt: new Date(),
+  });
+
+  await Affiliate.updateOne(
+    { _id: fixtures.main._id },
+    { $set: { status: "suspended" } }
+  );
+  try {
+    const result = await calculateAttributedSaleCommissions({
+      attributedSaleId: sale._id,
+    });
+    assert.ok(result.created > 0);
+    assert.equal(
+      await CommissionLedger.countDocuments({
+        attributedSale: sale._id,
+        beneficiaryRole: "main_affiliate",
+      }),
+      0
+    );
+  } finally {
+    await Affiliate.updateOne(
+      { _id: fixtures.main._id },
+      { $set: { status: "approved" } }
+    );
+  }
+});
+
 test("test-only rule produces one idempotent ledger entry", async () => {
   const sale = await AttributedSale.findOne({});
   if (!sale) {

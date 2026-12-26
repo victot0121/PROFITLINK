@@ -12,6 +12,13 @@ import {
 import { protect } from "../middlewares/auth.middleware.js";
 import { authorizeRoles } from "../middlewares/role.middleware.js";
 import { requireVendorProfileStatus } from "../middlewares/vendor.middleware.js";
+import {
+  cancelMyVendorSettlement,
+  createMyVendorSettlement,
+  getMyVendorEarnings,
+  getMyVendorSettlementById,
+  getMyVendorSettlements,
+} from "../controllers/vendor-settlement.controller.js";
 
 const router = express.Router();
 
@@ -32,6 +39,41 @@ router.patch(
   authorizeRoles("vendor"),
   requireVendorProfileStatus("pending", "approved", "rejected"),
   updateMyVendorProfile
+);
+router.get(
+  "/me/earnings",
+  protect,
+  authorizeRoles("vendor"),
+  requireVendorProfileStatus("approved"),
+  getMyVendorEarnings
+);
+router.post(
+  "/me/settlements",
+  protect,
+  authorizeRoles("vendor"),
+  requireVendorProfileStatus("approved"),
+  createMyVendorSettlement
+);
+router.get(
+  "/me/settlements",
+  protect,
+  authorizeRoles("vendor"),
+  requireVendorProfileStatus("approved"),
+  getMyVendorSettlements
+);
+router.get(
+  "/me/settlements/:id",
+  protect,
+  authorizeRoles("vendor"),
+  requireVendorProfileStatus("approved"),
+  getMyVendorSettlementById
+);
+router.patch(
+  "/me/settlements/:id/cancel",
+  protect,
+  authorizeRoles("vendor"),
+  requireVendorProfileStatus("approved"),
+  cancelMyVendorSettlement
 );
 
 // Admin-only routes

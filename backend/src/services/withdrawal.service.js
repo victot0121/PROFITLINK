@@ -63,10 +63,10 @@ const ensureWithdrawalsEnabled = () => {
   }
 };
 
-const ensureEligibleAffiliate = async (userId) => {
+const ensureEligibleAffiliate = async (userId, session = null) => {
   const [affiliate, user] = await Promise.all([
-    Affiliate.findOne({ user: userId }),
-    User.findById(userId).select("role status"),
+    Affiliate.findOne({ user: userId }).session(session),
+    User.findById(userId).select("role status").session(session),
   ]);
   if (
     !affiliate ||
@@ -308,7 +308,7 @@ export const createWithdrawal = async ({
   bankBeneficiaryId,
 }) => {
   ensureWithdrawalsEnabled();
-  const affiliate = await ensureEligibleAffiliate(userId);
+  await ensureEligibleAffiliate(userId);
   if (!mongoose.isValidObjectId(bankBeneficiaryId)) {
     invalid("Invalid bank beneficiary ID.");
   }
@@ -330,6 +330,7 @@ export const createWithdrawal = async ({
 
   try {
     const withdrawal = await withAccountTransaction(userId, async (session) => {
+      const eligibleAffiliate = await ensureEligibleAffiliate(userId, session);
       const repeated = await Withdrawal.findOne({
         user: userId,
         idempotencyKey,
@@ -359,7 +360,7 @@ export const createWithdrawal = async ({
         [
           {
             user: userId,
-            affiliate: affiliate._id,
+            affiliate: eligibleAffiliate._id,
             reference: makeReference(),
             idempotencyKey,
             amountKobo,
@@ -462,6 +463,7 @@ export const transitionWithdrawal = async ({
         conflict(`Withdrawal cannot transition from ${withdrawal.status} to ${status}.`);
       }
       if (["approved", "processing", "paid"].includes(status)) {
+        await ensureEligibleAffiliate(preliminary.user, session);
         await assertWithdrawalFunded(preliminary.user, withdrawal, session);
       }
 

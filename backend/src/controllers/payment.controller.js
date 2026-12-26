@@ -11,6 +11,7 @@ import {
 import {
   createOrFindAttributedSale,
 } from "../services/attributed-sale.service.js";
+import { recordVendorSaleEarning } from "../services/vendor-settlement.service.js";
 
 const toKobo = (amount) => {
   const text = Number(amount).toFixed(2);
@@ -197,6 +198,10 @@ export const verifyPayment = async (req, res, next) => {
         );
       }
       if (purchase?.status === "verified") {
+        await recordVendorSaleEarning({
+          purchaseId: purchase._id,
+          transactionId: transaction._id,
+        });
         await createOrFindAttributedSale({
           purchase,
           transaction,
@@ -273,6 +278,10 @@ export const verifyPayment = async (req, res, next) => {
     purchase = verifiedPurchase;
 
     const updated = await Transaction.findById(transaction._id);
+    await recordVendorSaleEarning({
+      purchaseId: purchase._id,
+      transactionId: updated._id,
+    });
     await createOrFindAttributedSale({
       purchase,
       transaction: updated,

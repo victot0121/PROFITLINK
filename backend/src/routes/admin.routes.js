@@ -1,7 +1,18 @@
 
 import express from "express";
 
-import { getAdminDashboard } from "../controllers/admin.controller.js";
+import {
+  getAdminAffiliatePerformanceReport,
+  getAdminCommissionWithdrawalReport,
+  getAdminDashboard,
+  getAdminFinancialSummaryReport,
+  getAdminPaymentRefundReport,
+  getAdminProductPerformanceReport,
+  getAdminReconciliationReport,
+  getAdminSalesPerformanceReport,
+  getAdminVendorPerformanceReport,
+  getAdminVendorSettlementReport,
+} from "../controllers/admin.controller.js";
 import { protect } from "../middlewares/auth.middleware.js";
 import { authorizeRoles } from "../middlewares/role.middleware.js";
 import {
@@ -11,9 +22,17 @@ import {
 import {
   getAdminAffiliates,
   getAdminAffiliateById,
+  getAdminAffiliatePerformance,
   updateAffiliateStatus,
   updateAffiliateIndependence,
 } from "../controllers/affiliate.controller.js";
+import {
+  getAdminAuditLogs,
+  getAdminUserActivity,
+  getAdminUserById,
+  getAdminUsers,
+  updateAdminUserStatus,
+} from "../controllers/user-administration.controller.js";
 import {
   getAdminAttributedSales,
 } from "../controllers/referral-statistics.controller.js";
@@ -37,6 +56,24 @@ import {
   recordWithdrawalPayout,
   rejectWithdrawal,
 } from "../controllers/withdrawal.controller.js";
+import {
+  getAdminVendorSettlementById,
+  getAdminVendorEarnings,
+  getAdminVendorSettlementPayouts,
+  getAdminVendorSettlementSummary,
+  getAdminVendorSettlements,
+  processVendorSettlement,
+  reconcileAdminVendorEarnings,
+  recordVendorSettlementFailure,
+  recordVendorSettlementPaid,
+  rejectVendorSettlement,
+  reviewVendorSettlement,
+} from "../controllers/vendor-settlement.controller.js";
+import {
+  getAdminUserSessions,
+  revokeAdminUserSession,
+  revokeAdminUserSessions,
+} from "../controllers/session.controller.js";
 
 const router = express.Router();
 
@@ -46,6 +83,117 @@ router.get(
   protect,
   authorizeRoles("admin"),
   getAdminDashboard
+);
+
+router.get(
+  "/reports/financial-summary",
+  protect,
+  authorizeRoles("admin"),
+  getAdminFinancialSummaryReport
+);
+router.get(
+  "/reports/sales",
+  protect,
+  authorizeRoles("admin"),
+  getAdminSalesPerformanceReport
+);
+router.get(
+  "/reports/vendors",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorPerformanceReport
+);
+router.get(
+  "/reports/affiliates",
+  protect,
+  authorizeRoles("admin"),
+  getAdminAffiliatePerformanceReport
+);
+router.get(
+  "/reports/products",
+  protect,
+  authorizeRoles("admin"),
+  getAdminProductPerformanceReport
+);
+router.get(
+  "/reports/payments-refunds",
+  protect,
+  authorizeRoles("admin"),
+  getAdminPaymentRefundReport
+);
+router.get(
+  "/reports/commissions-withdrawals",
+  protect,
+  authorizeRoles("admin"),
+  getAdminCommissionWithdrawalReport
+);
+router.get(
+  "/reports/vendor-settlements",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorSettlementReport
+);
+router.get(
+  "/reports/reconciliation",
+  protect,
+  authorizeRoles("admin"),
+  getAdminReconciliationReport
+);
+
+router.get(
+  "/users",
+  protect,
+  authorizeRoles("admin"),
+  getAdminUsers
+);
+
+router.get(
+  "/users/:id/activity",
+  protect,
+  authorizeRoles("admin"),
+  getAdminUserActivity
+);
+
+router.get(
+  "/users/:id",
+  protect,
+  authorizeRoles("admin"),
+  getAdminUserById
+);
+
+router.patch(
+  "/users/:id/status",
+  protect,
+  authorizeRoles("admin"),
+  updateAdminUserStatus
+);
+
+router.get(
+  "/users/:userId/sessions",
+  protect,
+  authorizeRoles("admin"),
+  getAdminUserSessions
+);
+
+router.delete(
+  "/users/:userId/sessions/:sessionId",
+  protect,
+  authorizeRoles("admin"),
+  revokeAdminUserSession
+);
+
+router.delete(
+  "/users/:userId/sessions",
+  protect,
+  authorizeRoles("admin"),
+  revokeAdminUserSessions
+);
+
+router.get(
+  "/audit-logs",
+  protect,
+  authorizeRoles("admin"),
+  getAdminAuditLogs
 );
 
 router.get(
@@ -67,6 +215,13 @@ router.get(
   protect,
   authorizeRoles("admin"),
   getAdminAffiliates
+);
+
+router.get(
+  "/affiliates/:id/performance",
+  protect,
+  authorizeRoles("admin"),
+  getAdminAffiliatePerformance
 );
 
 router.get(
@@ -207,6 +362,83 @@ router.patch(
   protect,
   authorizeRoles("admin"),
   recordWithdrawalFailure
+);
+
+router.get(
+  "/vendor-settlements",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorSettlements
+);
+
+router.get(
+  "/vendor-settlements/summary",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorSettlementSummary
+);
+
+router.get(
+  "/vendor-settlements/earnings",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorEarnings
+);
+
+router.get(
+  "/vendor-settlements/payouts",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorSettlementPayouts
+);
+
+router.post(
+  "/vendor-settlements/reconcile-earnings",
+  protect,
+  authorizeRoles("admin"),
+  reconcileAdminVendorEarnings
+);
+
+router.get(
+  "/vendor-settlements/:id",
+  protect,
+  authorizeRoles("admin"),
+  getAdminVendorSettlementById
+);
+
+router.patch(
+  "/vendor-settlements/:id/approve",
+  protect,
+  authorizeRoles("admin"),
+  reviewVendorSettlement
+);
+
+router.patch(
+  "/vendor-settlements/:id/reject",
+  protect,
+  authorizeRoles("admin"),
+  rejectVendorSettlement
+);
+
+router.patch(
+  "/vendor-settlements/:id/processing",
+  protect,
+  authorizeRoles("admin"),
+  processVendorSettlement
+);
+
+router.patch(
+  "/vendor-settlements/:id/paid",
+  protect,
+  authorizeRoles("admin"),
+  recordVendorSettlementPaid
+);
+
+router.patch(
+  "/vendor-settlements/:id/failed",
+  protect,
+  authorizeRoles("admin"),
+  recordVendorSettlementFailure
 );
 
 export default router;

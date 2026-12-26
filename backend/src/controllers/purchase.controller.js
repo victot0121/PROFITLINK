@@ -17,6 +17,7 @@ import { verifyReferralAttributionToken } from "../services/referral.service.js"
 import ReferralVisit from "../models/referralVisit.model.js";
 import { reverseAttributedSale } from "../services/attributed-sale.service.js";
 import Transaction from "../models/transaction.model.js";
+import { recordVendorRefundReversal } from "../services/vendor-settlement.service.js";
 
 const getDownloadLimit = () => {
   const configured = Number.parseInt(
@@ -577,6 +578,7 @@ export const changePurchaseStatus = async (req, res, next) => {
         { $set: { status: "refunded", refundStatus: "full" } }
       );
       await reverseAttributedSale(purchase._id, "refunded");
+      await recordVendorRefundReversal({ purchaseId: purchase._id });
     } else {
       const purchaseUpdate = await Purchase.findOneAndUpdate(
         { _id: purchase._id, status: { $in: ["pending", "verified"] } },
