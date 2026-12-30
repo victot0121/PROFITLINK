@@ -1,16 +1,9 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import Product from "../src/models/product.model.js";
@@ -20,9 +13,7 @@ import User from "../src/models/user.model.js";
 import Vendor from "../src/models/vendor.model.js";
 import VendorEarning from "../src/models/vendorEarning.model.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_admin_reporting_test`;
+const testUri = testDatabaseUri("profitlink_admin_reporting_test");
 const runId = randomUUID();
 const testEmail = (role) => `${role}-${runId}@admin-report.example.com`;
 const password = "AdminReportingTest123!";
@@ -344,6 +335,21 @@ test("sales pagination, date validation, and read-only reconciliation work", asy
   assert.equal(
     reconciliation.body.data.checks.vendorEarningLedgerMismatches.rows.length,
     1
+  );
+  assert.ok(
+    reconciliation.body.data.checks.missingCommissionLedgerRecords
+  );
+  assert.ok(
+    reconciliation.body.data.checks.fullRefundCommissionReversalMismatches
+  );
+  assert.ok(
+    reconciliation.body.data.checks.withdrawalReservationMismatches
+  );
+  assert.ok(
+    reconciliation.body.data.checks.vendorSettlementReservationMismatches
+  );
+  assert.ok(
+    reconciliation.body.data.checks.payoutRecoveryMismatches
   );
   assert.match(reconciliation.body.data.scope, /Read-only/);
 });

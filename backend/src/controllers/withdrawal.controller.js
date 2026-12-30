@@ -13,11 +13,13 @@ import {
   getBankBeneficiary,
   getWithdrawalBalance,
   serializeBeneficiary,
+  serializeAdminWithdrawal,
   serializeWithdrawal,
   transitionWithdrawal,
   upsertBankBeneficiary,
   WithdrawalServiceError,
 } from "../services/withdrawal.service.js";
+import { decimalIntegerToBigInt } from "../utils/financial-amount.js";
 
 const parsePagination = (query) => {
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
@@ -62,7 +64,8 @@ const populateAdminWithdrawal = (query) =>
   query
     .populate("user", "firstName lastName email")
     .populate("affiliate", "role referralCode status")
-    .populate("reviewer", "firstName lastName");
+    .populate("reviewer", "firstName lastName")
+    .populate("paidConfirmedBy", "firstName lastName");
 
 export const getMyWithdrawalBalance = async (req, res, next) => {
   try {
@@ -190,7 +193,7 @@ export const cancelMyWithdrawal = async (req, res, next) => {
     });
     return res.status(200).json({
       success: true,
-      data: { withdrawal: serializeWithdrawal(withdrawal) },
+      data: { withdrawal: serializeAdminWithdrawal(withdrawal) },
     });
   } catch (error) {
     return handleError(res, next, error);
@@ -233,7 +236,7 @@ export const getAdminWithdrawals = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: {
-        withdrawals: withdrawals.map(serializeWithdrawal),
+        withdrawals: withdrawals.map(serializeAdminWithdrawal),
         pagination: { page, limit, total, pages: Math.ceil(total / limit) },
       },
     });
@@ -255,7 +258,7 @@ export const getAdminWithdrawalById = async (req, res, next) => {
     }
     return res.status(200).json({
       success: true,
-      data: { withdrawal: serializeWithdrawal(withdrawal) },
+      data: { withdrawal: serializeAdminWithdrawal(withdrawal) },
     });
   } catch (error) {
     return next(error);
@@ -301,12 +304,21 @@ export const processWithdrawal = async (req, res, next) => {
 export const recordWithdrawalPayout = async (req, res, next) => {
   const parsed = withdrawalPayoutSchema.safeParse(req.body);
   if (!parsed.success) {
-    return validationError(res, "A payout reference is required.", parsed.error);
+    return validationError(
+      res,
+      "Verified payout reference, amount, currency, payment date, evidence, and reason are required.",
+      parsed.error
+    );
   }
   return transitionAdminWithdrawal(req, res, next, {
     fromStatuses: ["processing"],
     status: "paid",
     payoutReference: parsed.data.payoutReference,
+    amountKobo: parsed.data.amountKobo,
+    currency: parsed.data.currency,
+    paymentDate: new Date(parsed.data.paymentDate),
+    evidenceReference: parsed.data.evidenceReference,
+    reviewNotes: parsed.data.reason,
   });
 };
 
@@ -332,7 +344,7 @@ const transitionAdminWithdrawal = async (req, res, next, transition) => {
     });
     return res.status(200).json({
       success: true,
-      data: { withdrawal: serializeWithdrawal(withdrawal) },
+      data: { withdrawal: serializeAdminWithdrawal(withdrawal) },
     });
   } catch (error) {
     return handleError(res, next, error);
@@ -368,7 +380,6 @@ export const getAdminWithdrawalSummary = async (req, res, next) => {
       affiliate: { $exists: true },
       ...dateFilter(req.query),
     };
-    const withdrawals = await Withdrawal.find(filter).select("status amountKobo");
     const summary = {
       pending: "0",
       approved: "0",
@@ -383,11 +394,22 @@ export const getAdminWithdrawalSummary = async (req, res, next) => {
     const totals = Object.fromEntries(
       Object.keys(summary).map((key) => [key, 0n])
     );
-    for (const withdrawal of withdrawals) {
-      if (!Number.isSafeInteger(withdrawal.amountKobo) || withdrawal.amountKobo < 0) {
-        throw new Error("Invalid withdrawal amount in stored financial record.");
+    const rows = await Withdrawal.aggregate([
+      { $match: filter },
+      {
+        $group: {
+          _id: "$status",
+          amount: { $sum: { $toDecimal: "$amountKobo" } },
+        },
+      },
+    ]);
+    for (const row of rows) {
+      if (Object.prototype.hasOwnProperty.call(totals, row._id)) {
+        totals[row._id] += decimalIntegerToBigInt(
+          row.amount,
+          "withdrawal"
+        );
       }
-      totals[withdrawal.status] += BigInt(withdrawal.amountKobo);
     }
     for (const status of Object.keys(summary)) {
       if (status in totals) summary[status] = totals[status].toString();

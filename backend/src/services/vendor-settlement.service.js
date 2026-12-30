@@ -3,10 +3,12 @@ import mongoose from "mongoose";
 import Purchase from "../models/purchase.model.js";
 import Transaction from "../models/transaction.model.js";
 import Vendor from "../models/vendor.model.js";
+import { amountToKobo } from "../utils/financial-amount.js";
 import User from "../models/user.model.js";
 import VendorEarning from "../models/vendorEarning.model.js";
 import VendorSettlement from "../models/vendorSettlement.model.js";
 import VendorSettlementAccount from "../models/vendorSettlementAccount.model.js";
+import { writeAdminAuditLogInTransaction } from "./admin-audit.service.js";
 
 const ACTIVE_STATUSES = ["pending", "approved", "processing"];
 const FUNDED_STATUSES = [...ACTIVE_STATUSES, "paid"];
@@ -109,18 +111,6 @@ export const requireApprovedVendor = async (vendorId, session = null) => {
   return vendor;
 };
 
-const purchaseAmountToKobo = (amount) => {
-  const numeric = Number(amount);
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    throw new Error("Invalid purchase amount.");
-  }
-  const kobo = numeric * 100;
-  if (!Number.isSafeInteger(kobo) || kobo <= 0) {
-    throw new Error("Purchase amount cannot be represented as integer kobo.");
-  }
-  return kobo;
-};
-
 export const recordVendorSaleEarning = async ({ purchaseId, transactionId }) => {
   if (
     !mongoose.isValidObjectId(purchaseId) ||
@@ -148,11 +138,17 @@ export const recordVendorSaleEarning = async ({ purchaseId, transactionId }) => 
     String(transaction.purchase) !== String(purchase._id) ||
     String(transaction.vendor) !== String(purchase.vendor) ||
     String(transaction.customer) !== String(purchase.customer) ||
-    String(transaction.product) !== String(purchase.product) ||
-    String(transaction.currency).toUpperCase() !==
-      String(purchase.currency).toUpperCase()
+    String(transaction.product) !== String(purchase.product)
   ) {
     return null;
+  }
+  if (
+    String(transaction.currency).trim().toUpperCase() !== "NGN" ||
+    String(purchase.currency).trim().toUpperCase() !== "NGN" ||
+    String(transaction.currency).trim().toUpperCase() !==
+      String(purchase.currency).trim().toUpperCase()
+  ) {
+    throw new Error("Verified transaction and purchase currencies do not match.");
   }
   if (
     transaction.currency.toUpperCase() !== "NGN" ||
@@ -162,8 +158,11 @@ export const recordVendorSaleEarning = async ({ purchaseId, transactionId }) => 
   ) {
     return null;
   }
-  const expectedAmount = purchaseAmountToKobo(purchase.amount);
-  if (transaction.amount !== expectedAmount) {
+  const expectedAmount = amountToKobo(purchase.amount);
+  if (
+    !Number.isSafeInteger(transaction.amount) ||
+    transaction.amount !== expectedAmount
+  ) {
     throw new Error("Verified transaction and purchase amounts do not match.");
   }
   if (!(await Vendor.exists({ _id: purchase.vendor }))) {
@@ -183,66 +182,89 @@ export const recordVendorSaleEarning = async ({ purchaseId, transactionId }) => 
     });
   } catch (error) {
     if (error?.code !== 11000) throw error;
-    return VendorEarning.findOne({
+    const existing = await VendorEarning.findOne({
       transaction: transaction._id,
       kind: "sale_gross",
     });
+    if (
+      !existing ||
+      existing.amountKobo !== transaction.amount ||
+      existing.currency !== "NGN" ||
+      String(existing.purchase) !== String(purchase._id) ||
+      String(existing.vendor) !== String(purchase.vendor)
+    ) {
+      throw new Error("Existing vendor earning conflicts with verified payment.");
+    }
+    return existing;
   }
 };
 
-export const recordVendorRefundReversal = async ({ purchaseId }) => {
+export const recordVendorRefundReversal = async ({ purchaseId, session = null }) => {
   if (!mongoose.isValidObjectId(purchaseId)) {
     invalid("Invalid purchase ID.");
   }
-  const purchase = await Purchase.findById(purchaseId);
+  const purchaseQuery = Purchase.findById(purchaseId);
+  if (session) purchaseQuery.session(session);
+  const purchase = await purchaseQuery;
   if (!purchase || purchase.status !== "refunded" || purchase.refundStatus !== "full") {
     return null;
   }
-  const transaction = await Transaction.findOne({
+  const transactionQuery = Transaction.findOne({
     purchase: purchase._id,
     status: "refunded",
     refundStatus: "full",
   });
+  if (session) transactionQuery.session(session);
+  const transaction = await transactionQuery;
   if (!transaction) return null;
-  const sale = await VendorEarning.findOne({
+  const saleQuery = VendorEarning.findOne({
     vendor: purchase.vendor,
     purchase: purchase._id,
     transaction: transaction._id,
     kind: "sale_gross",
   });
+  if (session) saleQuery.session(session);
+  const sale = await saleQuery;
   if (!sale) return null;
 
-  try {
-    return await withVendorTransaction(purchase.vendor, async (session) => {
-      const existing = await VendorEarning.findOne({
-        transaction: transaction._id,
-        kind: "refund_reversal",
-      }).session(session);
-      if (existing) return existing;
-      const [reversal] = await VendorEarning.create(
-        [
-          {
-            vendor: purchase.vendor,
-            purchase: purchase._id,
-            transaction: transaction._id,
-            kind: "refund_reversal",
-            amountKobo: sale.amountKobo,
-            currency: "NGN",
-            idempotencyKey: `refund:${transaction._id}`,
-            reverses: sale._id,
-            reason: "Full refund reversal of gross vendor receipt.",
-          },
-        ],
-        { session }
-      );
-      return reversal;
-    });
-  } catch (error) {
-    if (error?.code !== 11000) throw error;
-    return VendorEarning.findOne({
+  const createReversal = async (activeSession) => {
+    const existingQuery = VendorEarning.findOne({
       transaction: transaction._id,
       kind: "refund_reversal",
     });
+    if (activeSession) existingQuery.session(activeSession);
+    const existing = await existingQuery;
+    if (existing) return existing;
+    const [reversal] = await VendorEarning.create(
+      [
+        {
+          vendor: purchase.vendor,
+          purchase: purchase._id,
+          transaction: transaction._id,
+          kind: "refund_reversal",
+          amountKobo: sale.amountKobo,
+          currency: "NGN",
+          idempotencyKey: `refund:${transaction._id}`,
+          reverses: sale._id,
+          reason: "Full refund reversal of gross vendor receipt.",
+        },
+      ],
+      activeSession ? { session: activeSession } : {}
+    );
+    return reversal;
+  };
+
+  try {
+    return session
+      ? await createReversal(session)
+      : await withVendorTransaction(purchase.vendor, createReversal);
+  } catch (error) {
+    if (error?.code !== 11000 || session) throw error;
+    const existingQuery = VendorEarning.findOne({
+      transaction: transaction._id,
+      kind: "refund_reversal",
+    });
+    return existingQuery;
   }
 };
 
@@ -634,6 +656,10 @@ export const transitionVendorSettlement = async ({
   reviewNotes,
   rejectionReason,
   payoutReference,
+  amountKobo,
+  currency,
+  paymentDate,
+  evidenceReference,
 }) => {
   if (!mongoose.isValidObjectId(settlementId)) {
     invalid("Invalid vendor settlement ID.");
@@ -667,6 +693,18 @@ export const transitionVendorSettlement = async ({
       if (!fromStatuses.includes(settlement.status)) {
         conflict(`Settlement cannot transition from ${settlement.status} to ${status}.`);
       }
+      const previousStatus = settlement.status;
+      if (status === "paid") {
+        if (
+          amountKobo !== settlement.amountKobo ||
+          currency !== settlement.currency ||
+          !payoutReference ||
+          !paymentDate ||
+          !evidenceReference
+        ) {
+          invalid("Confirmed payout details must match the reserved settlement.");
+        }
+      }
       if (["approved", "processing", "paid"].includes(status)) {
         await requireApprovedVendor(preliminary.vendor, session);
         await ensureSettlementFunded(preliminary.vendor, settlement, session);
@@ -682,6 +720,9 @@ export const transitionVendorSettlement = async ({
       if (status === "paid") {
         settlement.paidAt = now;
         settlement.payoutReference = payoutReference;
+        settlement.paymentDate = paymentDate;
+        settlement.evidenceReference = evidenceReference;
+        settlement.paidConfirmedBy = actorUserId;
       }
       if (status === "failed") {
         settlement.failedAt = now;
@@ -689,6 +730,38 @@ export const transitionVendorSettlement = async ({
         if (payoutReference) settlement.payoutReference = payoutReference;
       }
       await settlement.save({ session });
+      if (actorUserId && !vendorId) {
+        const vendor = await Vendor.findById(preliminary.vendor)
+          .select("user")
+          .session(session);
+        await writeAdminAuditLogInTransaction({
+          session,
+          adminUserId: actorUserId,
+          targetUserId: vendor?.user || null,
+          targetVendorId: preliminary.vendor,
+          targetResourceType: "vendor_settlement",
+          targetResourceId: settlement._id,
+          action: "vendor_settlement.status_changed",
+          previousValue: {
+            status: previousStatus,
+            amountKobo: settlement.amountKobo,
+            currency: settlement.currency,
+          },
+          newValue: {
+            status: settlement.status,
+            amountKobo: settlement.amountKobo,
+            currency: settlement.currency,
+            payoutReference: status === "paid" ? payoutReference : undefined,
+            paymentDate: status === "paid" ? paymentDate : undefined,
+            evidenceReference: status === "paid" ? evidenceReference : undefined,
+            confirmedAt: status === "paid" ? now : undefined,
+            confirmedBy: status === "paid" ? actorUserId : undefined,
+            rejectionReason: rejectionReason || undefined,
+            reviewNotes: reviewNotes || undefined,
+          },
+          reason: rejectionReason || reviewNotes || "",
+        });
+      }
       return settlement;
     });
   } catch (error) {
@@ -730,6 +803,20 @@ export const serializeVendorSettlement = (settlement) => ({
   failedAt: settlement.failedAt,
   createdAt: settlement.createdAt,
   updatedAt: settlement.updatedAt,
+});
+
+export const serializeAdminVendorSettlement = (settlement) => ({
+  ...serializeVendorSettlement(settlement),
+  paymentDate: settlement.paymentDate,
+  evidenceReference: settlement.evidenceReference,
+  paidConfirmedBy:
+    settlement.paidConfirmedBy?.firstName
+      ? {
+          id: settlement.paidConfirmedBy._id,
+          firstName: settlement.paidConfirmedBy.firstName,
+          lastName: settlement.paidConfirmedBy.lastName,
+        }
+      : settlement.paidConfirmedBy,
 });
 
 export const getVendorSettlementSummary = async (vendorId) => {

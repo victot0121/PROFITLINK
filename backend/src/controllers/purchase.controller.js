@@ -16,8 +16,14 @@ import {
 import { verifyReferralAttributionToken } from "../services/referral.service.js";
 import ReferralVisit from "../models/referralVisit.model.js";
 import { reverseAttributedSale } from "../services/attributed-sale.service.js";
-import Transaction from "../models/transaction.model.js";
-import { recordVendorRefundReversal } from "../services/vendor-settlement.service.js";
+import AttributedSale from "../models/attributedSale.model.js";
+import CommissionLedger from "../models/commissionLedger.model.js";
+import Vendor from "../models/vendor.model.js";
+import {
+  lockFinancialAccountsForUser,
+  withAdminAuditTransaction,
+} from "../services/admin-audit.service.js";
+import { getFinancialCurrency } from "../config/financial-currency.js";
 
 const getDownloadLimit = () => {
   const configured = Number.parseInt(
@@ -28,11 +34,6 @@ const getDownloadLimit = () => {
     return configured;
   }
   return 5;
-};
-
-const getCurrency = () => {
-  const configured = process.env.PURCHASE_CURRENCY?.trim();
-  return configured ? configured.toUpperCase() : "NGN";
 };
 
 const parsePagination = (query) => {
@@ -56,6 +57,14 @@ const purchaseResponse = (purchase) => ({
 
 export const createPurchase = async (req, res, next) => {
   try {
+    const currency = getFinancialCurrency();
+    if (!currency) {
+      return res.status(503).json({
+        success: false,
+        message: "Purchase and payment currency configuration is invalid.",
+      });
+    }
+
     const parsed = createPurchaseSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
@@ -86,6 +95,20 @@ export const createPurchase = async (req, res, next) => {
         message: "Approved product not found.",
       });
     }
+    const vendor = await Vendor.findOne({
+      _id: product.vendor,
+      status: "approved",
+    }).populate("user", "status");
+    if (
+      !vendor ||
+      String(vendor.user?._id || vendor.user) === "" ||
+      vendor.user?.status !== "active"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This product is unavailable because the vendor is not active.",
+      });
+    }
 
     const existing = await Purchase.findOne({
       customer: req.user._id,
@@ -108,6 +131,15 @@ export const createPurchase = async (req, res, next) => {
           parsed.data.referralToken
         );
         const affiliate = verified.affiliate;
+        if (
+          String(affiliate.user?._id || affiliate.user) ===
+          String(req.user._id)
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Self-referrals are not allowed.",
+          });
+        }
 
         if (
           affiliate.role === "main_affiliate"
@@ -180,7 +212,7 @@ export const createPurchase = async (req, res, next) => {
         product: product._id,
         vendor: product.vendor,
         amount: product.price,
-        currency: getCurrency(),
+        currency,
         status: "pending",
         verifiedAt: null,
         refundedAt: null,
@@ -204,60 +236,6 @@ export const createPurchase = async (req, res, next) => {
       }
       throw error;
     }
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const verifyPurchaseForTesting = async (req, res, next) => {
-  try {
-    if (process.env.NODE_ENV !== "test") {
-      return res.status(403).json({
-        success: false,
-        message: "Test purchase verification is disabled outside test environment.",
-      });
-    }
-
-    if (!mongoose.isValidObjectId(req.params.id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid purchase ID.",
-      });
-    }
-
-    const purchase = await Purchase.findOneAndUpdate(
-      { _id: req.params.id, status: "pending" },
-      {
-        $set: {
-          status: "verified",
-          verifiedAt: new Date(),
-          paymentReference: null,
-        },
-      },
-      { returnDocument: "after" }
-    );
-
-    if (!purchase) {
-      const existing = await Purchase.findById(req.params.id).select(
-        "_id status"
-      );
-      if (!existing) {
-        return res.status(404).json({
-          success: false,
-          message: "Purchase not found.",
-        });
-      }
-      return res.status(409).json({
-        success: false,
-        message: "Only pending purchases can be verified.",
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: "Purchase marked verified for testing.",
-      data: { purchase: purchaseResponse(purchase) },
-    });
   } catch (error) {
     next(error);
   }
@@ -352,11 +330,19 @@ export const downloadPurchasedProduct = async (req, res, next) => {
 
     const product = await Product.findOne({
       _id: purchase.product,
-      status: "approved",
       vendor: purchase.vendor,
     }).select("_id vendor status digitalFile");
 
     if (!product) {
+      return res.status(404).json({
+        success: false,
+        message: "Purchased product is unavailable.",
+      });
+    }
+    if (
+      product.status === "archived" ||
+      product.status === "rejected"
+    ) {
       return res.status(404).json({
         success: false,
         message: "Purchased product is unavailable.",
@@ -555,56 +541,75 @@ export const changePurchaseStatus = async (req, res, next) => {
       });
     }
 
-    if (parsed.data.status === "refunded") {
-      const purchaseUpdate = await Purchase.findOneAndUpdate(
-        { _id: purchase._id, status: { $in: ["pending", "verified"] } },
-        {
-          $set: {
-            status: "refunded",
-            refundedAt: new Date(),
-            refundStatus: "full",
-          },
-        },
-        { returnDocument: "after" }
-      );
-      if (!purchaseUpdate) {
-        return res.status(409).json({
-          success: false,
-          message: "Purchase status changed concurrently.",
-        });
-      }
-      await Transaction.updateMany(
-        { purchase: purchase._id, status: { $ne: "refunded" } },
-        { $set: { status: "refunded", refundStatus: "full" } }
-      );
-      await reverseAttributedSale(purchase._id, "refunded");
-      await recordVendorRefundReversal({ purchaseId: purchase._id });
-    } else {
-      const purchaseUpdate = await Purchase.findOneAndUpdate(
-        { _id: purchase._id, status: { $in: ["pending", "verified"] } },
-        {
-          $set: {
-            status: "revoked",
-            revokedAt: new Date(),
-          },
-        },
-        { returnDocument: "after" }
-      );
-      if (!purchaseUpdate) {
-        return res.status(409).json({
-          success: false,
-          message: "Purchase status changed concurrently.",
-        });
-      }
-      await reverseAttributedSale(purchase._id, "revoked");
-    }
+    const purchaseUpdate = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "purchase.revoked",
+      reason: "Purchase revoked by an administrator.",
+      mutate: async (session) => {
+        const currentPurchase = await Purchase.findOne({
+          _id: purchase._id,
+          status: { $in: ["pending", "verified"] },
+        }).session(session);
+        if (!currentPurchase) {
+          const error = new Error("Purchase status changed concurrently.");
+          error.statusCode = 409;
+          throw error;
+        }
+        const sale = await AttributedSale.findOne({
+          purchase: currentPurchase._id,
+        }).session(session);
+        if (sale) {
+          const commissions = await CommissionLedger.find({
+            attributedSale: sale._id,
+          }).select("beneficiaryUser").session(session);
+          const vendor = await Vendor.findById(currentPurchase.vendor)
+            .select("user")
+            .session(session);
+          const userIds = [
+            ...new Set([
+              ...commissions.map((entry) => String(entry.beneficiaryUser)),
+              ...(vendor ? [String(vendor.user)] : []),
+            ]),
+          ].sort();
+          for (const userId of userIds) {
+            await lockFinancialAccountsForUser(userId, session);
+          }
+        }
 
+        const previousValue = {
+          status: currentPurchase.status,
+          refundStatus: currentPurchase.refundStatus,
+        };
+        currentPurchase.status = "revoked";
+        currentPurchase.revokedAt = new Date();
+        await currentPurchase.save({ session });
+        await reverseAttributedSale(currentPurchase._id, "revoked", session);
+        return {
+          targetUser: currentPurchase.customer,
+          targetVendor: currentPurchase.vendor,
+          targetResourceType: "purchase",
+          targetResourceId: currentPurchase._id,
+          previousValue,
+          newValue: {
+            status: currentPurchase.status,
+            revokedAt: currentPurchase.revokedAt,
+          },
+          response: currentPurchase,
+        };
+      },
+    });
 
     return res.status(200).json({
       success: true,
-      data: { purchase: purchaseResponse(purchase) },
+      data: { purchase: purchaseResponse(purchaseUpdate) },
     });
   } catch (error) {
+    if (Number.isInteger(error.statusCode) && error.statusCode >= 400) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     next(error);
   }
 };

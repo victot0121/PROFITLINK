@@ -1,18 +1,32 @@
-import mongoose from "mongoose"
+import mongoose from "mongoose";
 
-const connectDB = async()=>{
-    try{
-      const connection = await mongoose.connect(
-         process.env.MONGODB_URI
-      )
-      console.log(
-      `MongoDB connected: ${connection.connection.host}`
+export const verifyMongoTransactionSupport = async () => {
+  if (process.env.NODE_ENV === "test") {
+    throw new Error(
+      "Test database startup must be performed through the test application runner."
     );
-    }catch(error){
-        console.error("MongoDB connection failed:", error.message);
-        process.exit(1);
-    }
-}
+  }
 
+  const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+  if (!hello.setName) {
+    throw new Error(
+      "MongoDB transactions require a replica set or managed MongoDB deployment."
+    );
+  }
+};
 
-export default connectDB
+const connectDB = async () => {
+  if (!process.env.MONGODB_URI?.trim()) {
+    throw new Error("MONGODB_URI is not configured.");
+  }
+
+  const connection = await mongoose.connect(process.env.MONGODB_URI);
+  if (process.env.NODE_ENV !== "test") {
+    await verifyMongoTransactionSupport();
+  }
+  console.log(
+    `MongoDB connected: ${connection.connection.host}`
+  );
+};
+
+export default connectDB;

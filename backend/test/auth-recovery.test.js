@@ -1,27 +1,19 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import AdminAuditLog from "../src/models/adminAuditLog.model.js";
 import RefreshToken from "../src/models/refreshToken.model.js";
 import User from "../src/models/user.model.js";
 import UserSession from "../src/models/userSession.model.js";
+import RateLimitEntry from "../src/models/rateLimitEntry.model.js";
 import { issuePasswordResetToken } from "../src/services/auth-recovery.service.js";
 import { setEmailTransportForTesting } from "../src/services/email.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_auth_recovery_test`;
+const testUri = testDatabaseUri("profitlink_auth_recovery_test");
 const password = "StrongCurrentPassword123!";
 const changedPassword = "ChangedPassword456!Secure";
 
@@ -110,6 +102,7 @@ before(async () => {
     AdminAuditLog.deleteMany({}),
     RefreshToken.deleteMany({}),
     UserSession.deleteMany({}),
+    RateLimitEntry.deleteMany({}),
     User.deleteMany({ email: /@auth-recovery-test\.example\.com$/ }),
   ]);
   emailMessages = [];
@@ -138,6 +131,7 @@ after(async () => {
     AdminAuditLog.deleteMany({}),
     RefreshToken.deleteMany({}),
     UserSession.deleteMany({}),
+    RateLimitEntry.deleteMany({}),
     User.deleteMany({ email: /@auth-recovery-test\.example\.com$/ }),
   ]);
   if (restoreTransport) restoreTransport();
@@ -396,5 +390,23 @@ test("recovery endpoints rate-limit repeated requests", async () => {
   assert.ok(responses.some((response) => response.status === 429));
   assert.ok(
     responses.every((response) => [202, 429].includes(response.status))
+  );
+});
+
+test("login attempts are rate-limited without storing raw identifiers", async () => {
+  const email = `login-limit-${Date.now()}@auth-recovery-test.example.com`;
+  let lastResponse;
+  for (let index = 0; index < 11; index += 1) {
+    lastResponse = await request("/api/auth/login", {
+      method: "POST",
+      body: { email, password: "WrongPassword123!" },
+    });
+  }
+  assert.equal(lastResponse.status, 429);
+  assert.equal(
+    await RateLimitEntry.countDocuments({
+      key: { $regex: email, $options: "i" },
+    }),
+    0
   );
 });

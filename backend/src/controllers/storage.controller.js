@@ -155,11 +155,26 @@ export const createProductUploadUrl = async (req, res, next) => {
         });
       }
 
-      const product = await Product.findById(productId).select("vendor");
+      const product = await Product.findById(productId).select(
+        "vendor status digitalFile thumbnail courseMaterials"
+      );
       if (!product || String(product.vendor) !== String(req.vendor._id)) {
         return res.status(404).json({
           success: false,
           message: "Product not found.",
+        });
+      }
+      if (
+        product.status === "approved" &&
+        ((purpose === "digitalFile" && product.digitalFile?.key) ||
+          (purpose === "thumbnail" && product.thumbnail?.key) ||
+          (purpose === "courseMaterial" &&
+            (product.courseMaterials?.length || 0) > 0))
+      ) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Replace this approved product only after the product is submitted for review.",
         });
       }
     }
@@ -296,6 +311,19 @@ export const uploadLocalProductFile = async (req, res, next) => {
         message: "You do not own this product.",
       });
     }
+    if (
+      product.status === "approved" &&
+      ((purpose === "digitalFile" && product.digitalFile?.key) ||
+        (purpose === "thumbnail" && product.thumbnail?.key) ||
+        (purpose === "courseMaterial" &&
+          (product.courseMaterials?.length || 0) > 0))
+    ) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Replace this approved product only after the product is submitted for review.",
+      });
+    }
 
     const saved = await saveLocalObject({
       vendorId: req.vendor._id,
@@ -367,6 +395,19 @@ export const attachProductStorage = async (req, res, next) => {
       return res.status(403).json({
         success: false,
         message: "You do not own this product.",
+      });
+    }
+    if (
+      product.status === "approved" &&
+      ((parsed.data.purpose === "digitalFile" && product.digitalFile?.key) ||
+        (parsed.data.purpose === "thumbnail" && product.thumbnail?.key) ||
+        (parsed.data.purpose === "courseMaterial" &&
+          (product.courseMaterials?.length || 0) > 0))
+    ) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Replace this approved product only after the product is submitted for review.",
       });
     }
 

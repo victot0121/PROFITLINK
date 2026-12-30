@@ -11,6 +11,7 @@ import Vendor from "../models/vendor.model.js";
 import VendorEarning from "../models/vendorEarning.model.js";
 import VendorSettlement from "../models/vendorSettlement.model.js";
 import Withdrawal from "../models/withdrawal.model.js";
+import RecoveryExposure from "../models/recoveryExposure.model.js";
 
 const AFFILIATE_ROLES = ["main_affiliate", "sub_affiliate", "third_party_affiliate"];
 const OPEN_PAYOUT_STATUSES = ["pending", "approved", "processing"];
@@ -777,7 +778,16 @@ export const getAdminReconciliationReport = async (range) => {
     currency: "NGN",
     ...rangeMatch("paidAt", range),
   };
-  const [duplicateGroups, vendorEarningChecks, missingAttributions] = await Promise.all([
+  const [
+    duplicateGroups,
+    vendorEarningChecks,
+    missingAttributions,
+    missingCommissionLedgers,
+    refundCommissionMismatches,
+    withdrawalReservationMismatches,
+    settlementReservationMismatches,
+    payoutRecoveryMismatches,
+  ] = await Promise.all([
     Transaction.aggregate([
       { $match: paid },
       {
@@ -862,6 +872,109 @@ export const getAdminReconciliationReport = async (range) => {
       { $limit: 100 },
       { $project: { _id: 1 } },
     ]),
+    AttributedSale.aggregate([
+      { $match: { status: "successful" } },
+      {
+        $lookup: {
+          from: CommissionLedger.collection.name,
+          localField: "_id",
+          foreignField: "attributedSale",
+          as: "ledger",
+        },
+      },
+      { $match: { ledger: { $eq: [] } } },
+      { $sort: { verifiedAt: -1, _id: 1 } },
+      { $limit: 100 },
+      { $project: { _id: 1, purchase: 1 } },
+    ]),
+    Purchase.aggregate([
+      { $match: { status: "refunded", refundStatus: "full" } },
+      {
+        $lookup: {
+          from: AttributedSale.collection.name,
+          localField: "_id",
+          foreignField: "purchase",
+          as: "attributedSale",
+        },
+      },
+      { $unwind: "$attributedSale" },
+      {
+        $lookup: {
+          from: CommissionLedger.collection.name,
+          localField: "attributedSale._id",
+          foreignField: "attributedSale",
+          as: "ledger",
+        },
+      },
+      {
+        $match: {
+          "ledger.0": { $exists: true },
+          ledger: { $elemMatch: { status: { $ne: "reversed" } } },
+        },
+      },
+      { $sort: { refundedAt: -1, _id: 1 } },
+      { $limit: 100 },
+      { $project: { _id: 1, ledgerStatuses: "$ledger.status" } },
+    ]),
+    Withdrawal.aggregate([
+      { $match: { status: { $in: OPEN_PAYOUT_STATUSES } } },
+      { $unwind: "$allocations" },
+      {
+        $group: {
+          _id: "$_id",
+          amountKobo: { $first: "$amountKobo" },
+          allocatedKobo: { $sum: "$allocations.amountKobo" },
+        },
+      },
+      { $match: { $expr: { $ne: ["$allocatedKobo", "$amountKobo"] } } },
+      { $limit: 100 },
+      {
+        $project: {
+          _id: 1,
+          amountKobo: 1,
+          allocatedKobo: 1,
+        },
+      },
+    ]),
+    VendorSettlement.aggregate([
+      { $match: { status: { $in: OPEN_PAYOUT_STATUSES } } },
+      { $unwind: "$allocations" },
+      {
+        $group: {
+          _id: "$_id",
+          amountKobo: { $first: "$amountKobo" },
+          allocatedKobo: { $sum: "$allocations.amountKobo" },
+        },
+      },
+      { $match: { $expr: { $ne: ["$allocatedKobo", "$amountKobo"] } } },
+      { $limit: 100 },
+      {
+        $project: {
+          _id: 1,
+          amountKobo: 1,
+          allocatedKobo: 1,
+        },
+      },
+    ]),
+    RecoveryExposure.aggregate([
+      {
+        $match: {
+          $expr: { $lt: ["$exposureKobo", "$recoveredKobo"] },
+        },
+      },
+      { $sort: { updatedAt: -1, _id: 1 } },
+      { $limit: 100 },
+      {
+        $project: {
+          _id: 1,
+          payoutType: 1,
+          payout: 1,
+          exposureKobo: 1,
+          recoveredKobo: 1,
+          status: 1,
+        },
+      },
+    ]),
   ]);
   return {
     scope: "Read-only; no financial records are repaired or changed.",
@@ -883,11 +996,38 @@ export const getAdminReconciliationReport = async (range) => {
         rows: missingAttributions.map((row) => ({ purchaseId: row._id })),
         truncated: missingAttributions.length === 100,
       },
+      missingCommissionLedgerRecords: {
+        rows: missingCommissionLedgers.map((row) => ({
+          attributedSaleId: row._id,
+          purchaseId: row.purchase,
+        })),
+        truncated: missingCommissionLedgers.length === 100,
+      },
+      fullRefundCommissionReversalMismatches: {
+        rows: refundCommissionMismatches.map((row) => ({
+          purchaseId: row._id,
+          ledgerStatuses: row.ledgerStatuses,
+        })),
+        truncated: refundCommissionMismatches.length === 100,
+      },
+      withdrawalReservationMismatches: {
+        rows: withdrawalReservationMismatches,
+        truncated: withdrawalReservationMismatches.length === 100,
+      },
+      vendorSettlementReservationMismatches: {
+        rows: settlementReservationMismatches,
+        truncated: settlementReservationMismatches.length === 100,
+      },
+      payoutRecoveryMismatches: {
+        rows: payoutRecoveryMismatches,
+        truncated: payoutRecoveryMismatches.length === 100,
+      },
     },
     caveats: [
       "Duplicate payment-attempt groups are reported, but sales summaries count a purchase only once.",
       "Vendor earning comparisons use the canonical latest successful transaction per purchase and NGN kobo values.",
       "The attribution check uses verified/refunded purchases with a recorded affiliate attribution; commission eligibility and rules are not inferred.",
+      "Commission, payout reservation and recovery checks are read-only discrepancy indicators; they do not infer unresolved business policy or repair records.",
     ],
   };
 };

@@ -12,14 +12,11 @@ import {
   createOrFindAttributedSale,
 } from "../services/attributed-sale.service.js";
 import { recordVendorSaleEarning } from "../services/vendor-settlement.service.js";
-
-const toKobo = (amount) => {
-  const text = Number(amount).toFixed(2);
-  const [naira, kobo] = text.split(".");
-  const value = BigInt(naira) * 100n + BigInt(kobo);
-  if (value <= 0n) throw new Error("Invalid purchase amount.");
-  return Number(value);
-};
+import { amountToKobo } from "../utils/financial-amount.js";
+import { getFinancialCurrency } from "../config/financial-currency.js";
+import {
+  validatePurchaseTransaction,
+} from "../services/payment-validation.service.js";
 
 const parsePagination = (query) => {
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
@@ -53,6 +50,14 @@ export const initializePayment = async (req, res, next) => {
       });
     }
 
+    const currency = getFinancialCurrency();
+    if (!currency) {
+      return res.status(503).json({
+        success: false,
+        message: "Purchase and payment currency configuration is invalid.",
+      });
+    }
+
     if (!mongoose.isValidObjectId(parsed.data.purchaseId)) {
       return res.status(400).json({ success: false, message: "Invalid purchase ID." });
     }
@@ -64,6 +69,12 @@ export const initializePayment = async (req, res, next) => {
     });
     if (!purchase) {
       return res.status(404).json({ success: false, message: "Pending purchase not found." });
+    }
+    if (purchase.currency !== currency) {
+      return res.status(409).json({
+        success: false,
+        message: "Purchase currency does not match the configured payment currency.",
+      });
     }
 
     const product = await Product.findOne({
@@ -92,10 +103,10 @@ export const initializePayment = async (req, res, next) => {
     }
 
     const reference = createPaymentReference();
-    const currency = (process.env.PAYSTACK_CURRENCY || "NGN").trim().toUpperCase();
     let amount;
     try {
-      amount = toKobo(purchase.amount);
+      amount = amountToKobo(purchase.amount);
+      if (amount <= 0) throw new Error("Invalid purchase amount.");
     } catch {
       return res.status(400).json({ success: false, message: "Invalid purchase amount." });
     }
@@ -155,8 +166,14 @@ export const initializePayment = async (req, res, next) => {
 const validateVerifiedPayment = (data, transaction) => {
   if (!data || data.status !== "success") return "Payment was not successful.";
   if (data.reference !== transaction.providerReference) return "Payment reference mismatch.";
-  if (Number(data.amount) !== transaction.amount) return "Payment amount mismatch.";
-  if (String(data.currency).toUpperCase() !== transaction.currency.toUpperCase()) {
+  if (
+    !Number.isSafeInteger(Number(data.amount)) ||
+    Number(data.amount) !== transaction.amount
+  ) return "Payment amount mismatch.";
+  if (
+    String(data.currency).trim().toUpperCase() !== "NGN" ||
+    String(data.currency).trim().toUpperCase() !== transaction.currency.toUpperCase()
+  ) {
     return "Payment currency mismatch.";
   }
   return null;
@@ -184,6 +201,13 @@ export const verifyPayment = async (req, res, next) => {
           message: "Purchase is no longer payable.",
         });
       }
+      const integrityMismatch = validatePurchaseTransaction(purchase, transaction);
+      if (integrityMismatch) {
+        return res.status(409).json({
+          success: false,
+          message: `Payment integrity check failed: ${integrityMismatch}`,
+        });
+      }
       if (purchase.status === "pending") {
         purchase = await Purchase.findOneAndUpdate(
           { _id: purchase._id, status: "pending" },
@@ -205,7 +229,7 @@ export const verifyPayment = async (req, res, next) => {
         await createOrFindAttributedSale({
           purchase,
           transaction,
-          verifiedAt: transaction.verifiedAt || new Date(),
+          verifiedAt: transaction.verifiedAt || purchase.verifiedAt,
         });
       }
       return res.status(200).json({
@@ -236,11 +260,42 @@ export const verifyPayment = async (req, res, next) => {
     let purchase = await Purchase.findById(transaction.purchase);
     if (!purchase || ["refunded", "revoked"].includes(purchase.status)) {
       await Transaction.updateOne(
-        { _id: transaction._id },
-        { $set: { status: "refunded", failureReason: "Purchase is no longer payable." } }
+        { _id: transaction._id, status: "pending" },
+        {
+          $set: {
+            status: "success",
+            providerTransactionId: String(verified.id || ""),
+            channel: verified.channel || null,
+            gatewayResponse: verified.gateway_response || null,
+            paidAt: verified.paid_at ? new Date(verified.paid_at) : new Date(),
+            verifiedAt: new Date(),
+            failureReason:
+              "Payment completed after the purchase became unavailable; refund confirmation is required.",
+          },
+        }
       );
       return res.status(409).json({ success: false, message: "Purchase is no longer payable." });
     }
+    const integrityMismatch = validatePurchaseTransaction(purchase, transaction);
+    if (integrityMismatch) {
+      return res.status(409).json({
+        success: false,
+        message: `Payment integrity check failed: ${integrityMismatch}`,
+      });
+    }
+
+    const verifiedPurchase = await Purchase.findOneAndUpdate(
+      { _id: purchase._id, status: "pending" },
+      { $set: { status: "verified", verifiedAt: new Date(), paymentReference: reference } },
+      { returnDocument: "after" }
+    );
+    if (!verifiedPurchase) {
+      return res.status(409).json({
+        success: false,
+        message: "Purchase is no longer eligible for verification.",
+      });
+    }
+    purchase = verifiedPurchase;
 
     const transactionUpdate = await Transaction.updateOne(
       { _id: transaction._id, status: "pending" },
@@ -258,24 +313,16 @@ export const verifyPayment = async (req, res, next) => {
     if (transactionUpdate.modifiedCount !== 1) {
       const current = await Transaction.findById(transaction._id);
       if (!current || current.status !== "success") {
+        await Purchase.updateOne(
+          { _id: purchase._id, status: "verified", paymentReference: reference },
+          { $set: { status: "pending", verifiedAt: null, paymentReference: null } }
+        );
         return res.status(409).json({
           success: false,
           message: "Payment transaction status changed.",
         });
       }
     }
-    const verifiedPurchase = await Purchase.findOneAndUpdate(
-      { _id: purchase._id, status: "pending" },
-      { $set: { status: "verified", verifiedAt: new Date(), paymentReference: reference } },
-      { returnDocument: "after" }
-    );
-    if (!verifiedPurchase) {
-      return res.status(409).json({
-        success: false,
-        message: "Purchase is no longer eligible for verification.",
-      });
-    }
-    purchase = verifiedPurchase;
 
     const updated = await Transaction.findById(transaction._id);
     await recordVendorSaleEarning({
@@ -285,7 +332,7 @@ export const verifyPayment = async (req, res, next) => {
     await createOrFindAttributedSale({
       purchase,
       transaction: updated,
-      verifiedAt: updated.verifiedAt || new Date(),
+      verifiedAt: updated.verifiedAt || purchase.verifiedAt,
     });
     return res.status(200).json({
       success: true,

@@ -1,23 +1,14 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
 import Affiliate from "../src/models/affiliate.model.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_affiliate_test`;
+const testUri = testDatabaseUri("profitlink_affiliate_test");
 const password = "AffiliateTest123!";
 
 let server;

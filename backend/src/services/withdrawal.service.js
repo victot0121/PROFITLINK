@@ -6,6 +6,7 @@ import CommissionLedger from "../models/commissionLedger.model.js";
 import User from "../models/user.model.js";
 import Withdrawal from "../models/withdrawal.model.js";
 import WithdrawalAccount from "../models/withdrawalAccount.model.js";
+import { writeAdminAuditLogInTransaction } from "./admin-audit.service.js";
 
 const AFFILIATE_ROLES = [
   "main_affiliate",
@@ -434,6 +435,10 @@ export const transitionWithdrawal = async ({
   reviewNotes,
   rejectionReason,
   payoutReference,
+  amountKobo,
+  currency,
+  paymentDate,
+  evidenceReference,
   failedAt,
 }) => {
   if (!mongoose.isValidObjectId(withdrawalId)) {
@@ -462,6 +467,18 @@ export const transitionWithdrawal = async ({
       if (!fromStatuses.includes(withdrawal.status)) {
         conflict(`Withdrawal cannot transition from ${withdrawal.status} to ${status}.`);
       }
+      const previousStatus = withdrawal.status;
+      if (status === "paid") {
+        if (
+          amountKobo !== withdrawal.amountKobo ||
+          currency !== withdrawal.currency ||
+          !payoutReference ||
+          !paymentDate ||
+          !evidenceReference
+        ) {
+          invalid("Confirmed payout details must match the reserved withdrawal.");
+        }
+      }
       if (["approved", "processing", "paid"].includes(status)) {
         await ensureEligibleAffiliate(preliminary.user, session);
         await assertWithdrawalFunded(preliminary.user, withdrawal, session);
@@ -479,6 +496,9 @@ export const transitionWithdrawal = async ({
       if (status === "paid") {
         withdrawal.paidAt = now;
         withdrawal.payoutReference = payoutReference;
+        withdrawal.paymentDate = paymentDate;
+        withdrawal.evidenceReference = evidenceReference;
+        withdrawal.paidConfirmedBy = actorUserId;
       }
       if (status === "failed") {
         withdrawal.failedAt = now;
@@ -486,6 +506,34 @@ export const transitionWithdrawal = async ({
         if (payoutReference) withdrawal.payoutReference = payoutReference;
       }
       await withdrawal.save({ session });
+      if (actorUserId && !allowedUserId) {
+        await writeAdminAuditLogInTransaction({
+          session,
+          adminUserId: actorUserId,
+          targetUserId: withdrawal.user,
+          targetResourceType: "withdrawal",
+          targetResourceId: withdrawal._id,
+          action: "withdrawal.status_changed",
+          previousValue: {
+            status: previousStatus,
+            amountKobo: withdrawal.amountKobo,
+            currency: withdrawal.currency,
+          },
+          newValue: {
+            status: withdrawal.status,
+            amountKobo: withdrawal.amountKobo,
+            currency: withdrawal.currency,
+            payoutReference: status === "paid" ? payoutReference : undefined,
+            paymentDate: status === "paid" ? paymentDate : undefined,
+            evidenceReference: status === "paid" ? evidenceReference : undefined,
+            confirmedAt: status === "paid" ? now : undefined,
+            confirmedBy: status === "paid" ? actorUserId : undefined,
+            rejectionReason: rejectionReason || undefined,
+            reviewNotes: reviewNotes || undefined,
+          },
+          reason: rejectionReason || reviewNotes || "",
+        });
+      }
       return withdrawal;
     });
   } catch (error) {
@@ -619,4 +667,18 @@ export const serializeWithdrawal = (withdrawal) => ({
   failedAt: withdrawal.failedAt,
   createdAt: withdrawal.createdAt,
   updatedAt: withdrawal.updatedAt,
+});
+
+export const serializeAdminWithdrawal = (withdrawal) => ({
+  ...serializeWithdrawal(withdrawal),
+  paymentDate: withdrawal.paymentDate,
+  evidenceReference: withdrawal.evidenceReference,
+  paidConfirmedBy:
+    withdrawal.paidConfirmedBy?.firstName
+      ? {
+          id: withdrawal.paidConfirmedBy._id,
+          firstName: withdrawal.paidConfirmedBy.firstName,
+          lastName: withdrawal.paidConfirmedBy.lastName,
+        }
+      : withdrawal.paidConfirmedBy,
 });

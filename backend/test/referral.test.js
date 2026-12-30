@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
@@ -26,9 +19,7 @@ import {
   createReferralAttributionToken,
 } from "../src/services/referral.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_referral_test`;
+const testUri = testDatabaseUri("profitlink_referral_test");
 const password = "ReferralTest123!";
 
 let server;
@@ -243,6 +234,19 @@ test("valid purchase accepts referral attribution", async () => {
   );
   assert.equal(String(fixtures.purchase.attribution.affiliate), String(fixtures.affiliate._id));
   assert.equal(fixtures.purchase.attribution.immutable, true);
+});
+
+test("affiliate cannot attribute their own purchase to their referral link", async () => {
+  const response = await request("/api/purchases", {
+    method: "POST",
+    token: tokenFor(fixtures.affiliateUser),
+    body: {
+      productId: String(fixtures.product._id),
+      referralToken: fixtures.attributionToken,
+    },
+  });
+  assert.equal(response.status, 400);
+  assert.equal(response.body.message, "Self-referrals are not allowed.");
 });
 
 test("purchase without referral continues normally", async () => {

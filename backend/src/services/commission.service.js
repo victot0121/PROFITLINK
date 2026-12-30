@@ -9,6 +9,7 @@ import Transaction from "../models/transaction.model.js";
 import AttributedSale from "../models/attributedSale.model.js";
 import Product from "../models/product.model.js";
 import Vendor from "../models/vendor.model.js";
+import { amountToKobo } from "../utils/financial-amount.js";
 
 export const toBasisPoints = (percentage) => {
   if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
@@ -37,19 +38,14 @@ export const calculateCommissionMinorUnits = ({
 };
 
 export const purchaseAmountToMinorUnits = (amount, currency = "NGN") => {
-  if (currency !== "NGN") {
+  if (String(currency).trim().toUpperCase() !== "NGN") {
     throw new Error("Unsupported commission currency.");
   }
-  const text = Number(amount).toFixed(2);
-  if (!/^\d+\.\d{2}$/.test(text)) {
+  const value = amountToKobo(amount);
+  if (value <= 0) {
     throw new Error("Invalid sale amount.");
   }
-  const [naira, kobo] = text.split(".");
-  const value = BigInt(naira) * 100n + BigInt(kobo);
-  if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error("Invalid sale amount.");
-  }
-  return Number(value);
+  return value;
 };
 
 export const generateCommissionReference = (saleId, beneficiaryId, role) =>
@@ -109,12 +105,27 @@ export const calculateAttributedSaleCommissions = async ({
     purchase.amount,
     purchase.currency
   );
-  const existing = await CommissionLedger.findOne({
-    attributedSale: sale._id,
-  });
-  if (existing) {
-    return { created: 0, reason: "Commission ledger already exists." };
+  const saleVerifiedAt = sale.verifiedAt;
+  if (!(saleVerifiedAt instanceof Date) || Number.isNaN(saleVerifiedAt.getTime())) {
+    throw new Error("Attributed sale verification timestamp is invalid.");
   }
+  const applicableRulePeriod = [
+    {
+      $or: [
+        { effectiveUntil: null },
+        { effectiveUntil: { $gt: saleVerifiedAt } },
+      ],
+    },
+    {
+      $or: [
+        { enabledForPeriod: true },
+        {
+          enabledForPeriod: { $exists: false },
+          isActive: true,
+        },
+      ],
+    },
+  ];
 
   const beneficiaries = [];
   const beneficiaryMap = new Map();
@@ -200,12 +211,24 @@ export const calculateAttributedSaleCommissions = async ({
     }
   }
 
-  for (const rule of await CommissionRule.find({
+  const platformRuleHistory = await CommissionRule.find({
     saleAffiliateRole: sale.directRole,
     beneficiaryRole: "platform",
-    isActive: true,
-    effectiveAt: { $lte: new Date() },
-  }).sort({ effectiveAt: -1, version: -1 })) {
+    basis: { $ne: "unconfirmed" },
+    effectiveAt: { $lte: saleVerifiedAt },
+    $and: applicableRulePeriod,
+  }).sort({ effectiveAt: -1, version: -1 });
+  const applicablePlatformRules = new Map();
+  for (const rule of platformRuleHistory) {
+    const identity =
+      `${rule.beneficiaryRole}:${rule.beneficiaryAffiliate || ""}:` +
+      `${rule.beneficiaryUser || ""}`;
+    if (!applicablePlatformRules.has(identity)) {
+      applicablePlatformRules.set(identity, rule);
+    }
+  }
+
+  for (const rule of applicablePlatformRules.values()) {
     if (rule.beneficiaryUser) {
       const platformUser = await User.findById(rule.beneficiaryUser)
         .select("_id status");
@@ -242,9 +265,9 @@ export const calculateAttributedSaleCommissions = async ({
   const rules = await CommissionRule.find({
     saleAffiliateRole: sale.directRole,
     beneficiaryRole: { $in: requiredRoles },
-    isActive: true,
     basis: { $ne: "unconfirmed" },
-    effectiveAt: { $lte: new Date() },
+    effectiveAt: { $lte: saleVerifiedAt },
+    $and: applicableRulePeriod,
   }).sort({ effectiveAt: -1, version: -1 });
 
   const groupedRules = new Map();
@@ -272,7 +295,6 @@ export const calculateAttributedSaleCommissions = async ({
     };
   }
 
-  const now = new Date();
   let totalPercentage = 0;
   const ledgerEntries = [];
   for (const beneficiary of beneficiaries) {
@@ -292,7 +314,7 @@ export const calculateAttributedSaleCommissions = async ({
                 String(beneficiary.user?._id || ""))
         );
     }
-    if (!rule || rule.effectiveAt > now) continue;
+    if (!rule || rule.effectiveAt > saleVerifiedAt) continue;
 
     totalPercentage += rule.percentage;
     const commissionAmount = calculateCommissionMinorUnits({
@@ -330,14 +352,56 @@ export const calculateAttributedSaleCommissions = async ({
     return { created: 0, reason: "Commission distribution is invalid." };
   }
 
+  const existingEntries = await CommissionLedger.find({
+    attributedSale: sale._id,
+  }).select("beneficiaryUser beneficiaryRole commissionRule");
+  const existingByBeneficiary = new Map(
+    existingEntries.map((entry) => [
+      `${entry.beneficiaryUser}:${entry.beneficiaryRole}`,
+      entry,
+    ])
+  );
+  const missingEntries = [];
+  for (const entry of ledgerEntries) {
+    const existingEntry = existingByBeneficiary.get(
+      `${entry.beneficiaryUser}:${entry.beneficiaryRole}`
+    );
+    if (existingEntry) {
+      if (String(existingEntry.commissionRule) !== String(entry.commissionRule)) {
+        throw new Error(
+          "Commission rule history conflicts with an existing ledger entry."
+        );
+      }
+      continue;
+    }
+    missingEntries.push(entry);
+  }
+
   try {
-    await CommissionLedger.insertMany(ledgerEntries, { ordered: false });
+    if (missingEntries.length) {
+      await CommissionLedger.insertMany(missingEntries, { ordered: false });
+    }
   } catch (error) {
     if (error?.code !== 11000) throw error;
   }
 
-  const created = await CommissionLedger.countDocuments({
+  const finalEntries = await CommissionLedger.find({
     attributedSale: sale._id,
-  });
-  return { created, reason: created ? null : "No ledger entries created." };
+  }).select("beneficiaryUser beneficiaryRole commissionRule");
+  for (const entry of ledgerEntries) {
+    const saved = finalEntries.find(
+      (candidate) =>
+        String(candidate.beneficiaryUser) === String(entry.beneficiaryUser) &&
+        candidate.beneficiaryRole === entry.beneficiaryRole
+    );
+    if (!saved || String(saved.commissionRule) !== String(entry.commissionRule)) {
+      throw new Error(
+        "Commission ledger is incomplete; retry or investigate the sale."
+      );
+    }
+  }
+  return {
+    created: missingEntries.length,
+    reason: missingEntries.length ? null : "Commission ledger already exists.",
+  };
 };

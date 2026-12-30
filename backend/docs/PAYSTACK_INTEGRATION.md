@@ -54,6 +54,48 @@ Content-Type: application/json
 
 The endpoint validates the exact raw request body. It supports both the
 current signed-header format and legacy `X-Paystack-Signature`.
+Successful refund events are recorded by provider refund reference in an
+immutable refund ledger and applied in MongoDB transactions. Duplicate events
+do not increase cumulative refund amounts twice.
+
+## Manual refund confirmation
+
+When an administrator has independently completed a refund in the Paystack
+Dashboard, the backend can record that external action:
+
+```http
+POST /api/admin/purchases/:purchaseId/refunds/confirm
+Authorization: Bearer <admin-jwt>
+Content-Type: application/json
+```
+
+```json
+{
+  "providerRefundReference": "PAYSTACK-REFUND-REFERENCE",
+  "amountKobo": 249900,
+  "currency": "NGN",
+  "processedAt": "2026-01-01T12:00:00.000Z",
+  "evidenceReference": "PAYSTACK-DASHBOARD-CASE-123",
+  "reason": "Independently confirmed against the Paystack Dashboard."
+}
+```
+
+This endpoint does not initiate a refund or transfer. It requires the
+administrator to attest to an independently completed provider action, checks
+the remaining transaction amount and currency, and atomically records the
+refund, confirmation, ledger reversals, and audit event. Evidence references
+are opaque identifiers; the application does not fetch URLs or accept file
+uploads for evidence. Repeating a matching reference is idempotent.
+
+Full refunds reverse unpaid vendor and commission entitlements. Any portion
+already paid is preserved in payout history and recorded as a separate
+pending-review recovery exposure. Partial refunds are recorded cumulatively,
+but do not apportion vendor earnings or affiliate commissions until an
+approved partial-refund allocation policy exists.
+
+The API base URL is fixed to `https://api.paystack.co` outside `NODE_ENV=test`.
+The test-only override accepts loopback HTTP URLs; redirects are rejected so
+the Paystack secret is not forwarded to another host.
 
 ## Missing dashboard signing secret
 

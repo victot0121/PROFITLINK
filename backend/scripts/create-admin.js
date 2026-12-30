@@ -1,14 +1,8 @@
-import dotenv from "dotenv";
-import dns from "node:dns";
-import { fileURLToPath } from "node:url";
+import "../src/config/load-env.js";
 import mongoose from "mongoose";
 import { z } from "zod";
 
 import User from "../src/models/user.model.js";
-
-const envPath = fileURLToPath(new URL("../src/.env", import.meta.url));
-dotenv.config({ path: envPath });
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 const adminSchema = z.object({
   firstName: z.string().trim().min(2).max(50),

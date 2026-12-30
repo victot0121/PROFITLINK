@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
+import { testDatabaseUri } from "./helpers/test-database.js";
 
 import app from "../src/app.js";
 import AdminAuditLog from "../src/models/adminAuditLog.model.js";
@@ -20,9 +13,7 @@ import UserSession from "../src/models/userSession.model.js";
 import Vendor from "../src/models/vendor.model.js";
 import { issuePasswordResetToken } from "../src/services/auth-recovery.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_session_management_test`;
+const testUri = testDatabaseUri("profitlink_session_management_test");
 const password = "SessionTestPassword123!";
 const changedPassword = "SessionChangedPassword456!";
 

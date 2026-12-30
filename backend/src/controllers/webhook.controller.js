@@ -4,9 +4,15 @@ import WebhookEvent from "../models/webhook-event.model.js";
 import { verifyPaystackWebhookSignature, verifyPaystackTransaction } from "../services/paystack.service.js";
 import { createOrFindAttributedSale, reverseAttributedSale } from "../services/attributed-sale.service.js";
 import {
-  recordVendorRefundReversal,
   recordVendorSaleEarning,
 } from "../services/vendor-settlement.service.js";
+import {
+  processPaystackRefund,
+  RefundProcessingError,
+} from "../services/refund.service.js";
+import {
+  validatePurchaseTransaction,
+} from "../services/payment-validation.service.js";
 
 const eventIdentifier = (event, data) =>
   event === "refund.processed"
@@ -122,6 +128,11 @@ export const handlePaystackWebhook = async (req, res) => {
             purchaseId: existingPurchase._id,
             transactionId: transaction._id,
           });
+          await createOrFindAttributedSale({
+            purchase: existingPurchase,
+            transaction,
+            verifiedAt: transaction.verifiedAt || existingPurchase.verifiedAt,
+          });
           await WebhookEvent.updateOne(
             { _id: webhookEvent._id },
             { $set: { status: "processed", processedAt: new Date() } }
@@ -148,8 +159,11 @@ export const handlePaystackWebhook = async (req, res) => {
       if (
         verified.reference !== reference ||
         verified.status !== "success" ||
+        !Number.isSafeInteger(Number(verified.amount)) ||
         Number(verified.amount) !== transaction.amount ||
-        String(verified.currency).toUpperCase() !== transaction.currency.toUpperCase()
+        String(verified.currency).trim().toUpperCase() !== "NGN" ||
+        String(verified.currency).trim().toUpperCase() !==
+          transaction.currency.trim().toUpperCase()
       ) {
         const transactionUpdate = await Transaction.updateOne(
           { _id: transaction._id, status: "pending" },
@@ -163,10 +177,37 @@ export const handlePaystackWebhook = async (req, res) => {
       }
 
       let purchase = await Purchase.findById(transaction.purchase);
+      if (purchase) {
+        const purchaseMismatch = validatePurchaseTransaction(
+          purchase,
+          transaction
+        );
+        if (purchaseMismatch) {
+          await WebhookEvent.updateOne(
+            { _id: webhookEvent._id },
+            { $set: { status: "failed", processedAt: new Date() } }
+          );
+          return res.status(400).json({
+            success: false,
+            message: `Webhook payment and purchase details do not match: ${purchaseMismatch}`,
+          });
+        }
+      }
       if (!purchase || ["refunded", "revoked"].includes(purchase.status)) {
         await Transaction.updateOne(
-          { _id: transaction._id },
-          { $set: { status: "refunded", failureReason: "Purchase is no longer payable." } }
+          { _id: transaction._id, status: "pending" },
+          {
+            $set: {
+              status: "success",
+              providerTransactionId: String(verified.id || ""),
+              channel: verified.channel || null,
+              gatewayResponse: verified.gateway_response || null,
+              paidAt: verified.paid_at ? new Date(verified.paid_at) : new Date(),
+              verifiedAt: new Date(),
+              failureReason:
+                "Payment completed after the purchase became unavailable; refund confirmation is required.",
+            },
+          }
         );
         await WebhookEvent.updateOne(
           { _id: webhookEvent._id },
@@ -174,6 +215,24 @@ export const handlePaystackWebhook = async (req, res) => {
         );
         return res.status(409).json({ success: false, message: "Purchase is no longer payable." });
       }
+
+      transaction.status = "pending";
+      const verifiedPurchase = await Purchase.findOneAndUpdate(
+        { _id: purchase._id, status: "pending" },
+        { $set: { status: "verified", verifiedAt: new Date(), paymentReference: reference } },
+        { returnDocument: "after" }
+      );
+      if (!verifiedPurchase) {
+        await WebhookEvent.updateOne(
+          { _id: webhookEvent._id },
+          { $set: { status: "failed", processedAt: new Date() } }
+        );
+        return res.status(409).json({
+          success: false,
+          message: "Purchase is no longer eligible for verification.",
+        });
+      }
+      purchase = verifiedPurchase;
 
       const transactionUpdate = await Transaction.updateOne(
         { _id: transaction._id, status: { $in: ["pending", "success"] } },
@@ -191,6 +250,10 @@ export const handlePaystackWebhook = async (req, res) => {
       if (transactionUpdate.modifiedCount !== 1) {
         const current = await Transaction.findById(transaction._id);
         if (!current || current.status !== "success") {
+          await Purchase.updateOne(
+            { _id: purchase._id, status: "verified", paymentReference: reference },
+            { $set: { status: "pending", verifiedAt: null, paymentReference: null } }
+          );
           await WebhookEvent.updateOne(
             { _id: webhookEvent._id },
             { $set: { status: "failed", processedAt: new Date() } }
@@ -202,22 +265,6 @@ export const handlePaystackWebhook = async (req, res) => {
         }
       }
       transaction.status = "success";
-      const verifiedPurchase = await Purchase.findOneAndUpdate(
-        { _id: purchase._id, status: "pending" },
-        { $set: { status: "verified", verifiedAt: new Date(), paymentReference: reference } },
-        { returnDocument: "after" }
-      );
-      if (!verifiedPurchase) {
-        await WebhookEvent.updateOne(
-          { _id: webhookEvent._id },
-          { $set: { status: "failed", processedAt: new Date() } }
-        );
-        return res.status(409).json({
-          success: false,
-          message: "Purchase is no longer eligible for verification.",
-        });
-      }
-      purchase = verifiedPurchase;
       await recordVendorSaleEarning({
         purchaseId: purchase._id,
         transactionId: transaction._id,
@@ -225,7 +272,7 @@ export const handlePaystackWebhook = async (req, res) => {
       await createOrFindAttributedSale({
         purchase,
         transaction,
-        verifiedAt: new Date(),
+        verifiedAt: transaction.verifiedAt || purchase.verifiedAt,
       });
     }
 
@@ -253,107 +300,31 @@ export const handlePaystackWebhook = async (req, res) => {
         });
       }
 
-      const refundId = `${reference}:${refundEventId}`;
-      const existingTransaction = await Transaction.findOne({
-        providerReference: reference,
-      }).select("+processedRefundIds");
-      if (!existingTransaction) {
+      const providerProcessedAt =
+        data.refunded_at || data.processed_at || data.created_at;
+      const processedAt = providerProcessedAt
+        ? new Date(providerProcessedAt)
+        : new Date();
+      try {
+        await processPaystackRefund({
+          providerReference: reference,
+          providerRefundReference: refundEventId,
+          amountKobo: refundAmountMinor,
+          currency: String(data.currency || "").toUpperCase(),
+          processedAt,
+        });
+      } catch (error) {
         await WebhookEvent.updateOne(
           { _id: webhookEvent._id },
           { $set: { status: "failed", processedAt: new Date() } }
         );
-        return res.status(404).json({
-          success: false,
-          message: "Transaction not found.",
-        });
-      }
-
-      let transaction = existingTransaction;
-      if (!existingTransaction.processedRefundIds.includes(refundId)) {
-        transaction = await Transaction.findOneAndUpdate(
-          {
-            providerReference: reference,
-            status: { $ne: "refunded" },
-            processedRefundIds: { $ne: refundId },
-            $expr: {
-              $lte: [
-                {
-                  $add: [
-                    { $ifNull: ["$refundedAmount", 0] },
-                    refundAmountMinor,
-                  ],
-                },
-                "$amount",
-              ],
-            },
-          },
-          {
-            $inc: { refundedAmount: refundAmountMinor },
-            $addToSet: { processedRefundIds: refundId },
-            $set: { failureReason: "Paystack refund processed." },
-          },
-          { returnDocument: "after" }
-        ).select("+processedRefundIds");
-        if (!transaction) {
-          const latest = await Transaction.findById(existingTransaction._id)
-            .select("+processedRefundIds");
-          if (!latest) {
-            return res.status(404).json({
-              success: false,
-              message: "Transaction not found.",
-            });
-          }
-          if (latest.processedRefundIds.includes(refundId)) {
-            transaction = latest;
-          } else {
-            const overRefunded =
-              Number(latest.refundedAmount || 0) + refundAmountMinor >
-              latest.amount;
-            await WebhookEvent.updateOne(
-              { _id: webhookEvent._id },
-              { $set: { status: "failed", processedAt: new Date() } }
-            );
-            return res.status(overRefunded || latest.status === "refunded" ? 400 : 409).json({
-              success: false,
-              message: overRefunded || latest.status === "refunded"
-                ? "Refund amount exceeds the remaining transaction amount."
-                : "Refund transaction state changed.",
-            });
-          }
-        }
-      }
-
-      const cumulativeRefund = Number(transaction.refundedAmount || 0);
-      const refundStatus =
-        cumulativeRefund >= transaction.amount ? "full" : "partial";
-      await Transaction.updateOne(
-        { _id: transaction._id, refundedAmount: cumulativeRefund },
-        {
-          $set: {
-            status: refundStatus === "full" ? "refunded" : "success",
-            refundStatus,
-          },
-        }
-      );
-      transaction = await Transaction.findById(transaction._id);
-      if (transaction) {
-        await Purchase.updateOne(
-          { _id: transaction.purchase, status: { $in: ["pending", "verified"] } },
-          {
-            $set: {
-              status: refundStatus === "full" ? "refunded" : "verified",
-              refundedAt: refundStatus === "full" ? new Date() : null,
-              refundedAmount: cumulativeRefund,
-              refundStatus,
-            },
-          }
-        );
-        if (refundStatus === "full") {
-          await reverseAttributedSale(transaction.purchase, "refunded");
-          await recordVendorRefundReversal({
-            purchaseId: transaction.purchase,
+        if (error instanceof RefundProcessingError) {
+          return res.status(error.statusCode).json({
+            success: false,
+            message: error.message,
           });
         }
+        throw error;
       }
     }
 

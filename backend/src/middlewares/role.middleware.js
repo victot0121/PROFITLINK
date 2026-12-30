@@ -8,6 +8,13 @@ const VALID_ROLES = [
   "customer",
 ];
 
+export const PURCHASER_ROLES = Object.freeze([
+  "customer",
+  "main_affiliate",
+  "sub_affiliate",
+  "third_party_affiliate",
+]);
+
 export const authorizeRoles = (...allowedRoles) => {
   // Validate role names when defining the route
   const invalidRoles = allowedRoles.filter(

@@ -1,16 +1,9 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
@@ -23,15 +16,36 @@ import Affiliate from "../src/models/affiliate.model.js";
 import Vendor from "../src/models/vendor.model.js";
 import Product from "../src/models/product.model.js";
 import Category from "../src/models/category.model.js";
+import RefundRecord from "../src/models/refundRecord.model.js";
+import RefundConfirmation from "../src/models/refundConfirmation.model.js";
+import RecoveryExposure from "../src/models/recoveryExposure.model.js";
+import RecoveryEntry from "../src/models/recoveryEntry.model.js";
+import Withdrawal from "../src/models/withdrawal.model.js";
+import VendorSettlement from "../src/models/vendorSettlement.model.js";
+import VendorEarning from "../src/models/vendorEarning.model.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_refund_test`;
+const testUri = testDatabaseUri("profitlink_refund_test");
 const password = "RefundTest123!";
 
 let server;
 let baseUrl;
 let fixtures;
+
+const request = async (urlPath, { method = "GET", token, body } = {}) => {
+  const response = await fetch(`${baseUrl}${urlPath}`, {
+    method,
+    headers: {
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    body: text ? JSON.parse(text) : null,
+  };
+};
 
 const tokenFor = (user) =>
   jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "1h" });
@@ -39,6 +53,13 @@ const tokenFor = (user) =>
 before(async () => {
   await mongoose.connect(testUri);
   await CommissionLedger.deleteMany({});
+  await RecoveryExposure.deleteMany({});
+  await RecoveryEntry.collection.deleteMany({});
+  await RefundConfirmation.collection.deleteMany({});
+  await RefundRecord.collection.deleteMany({});
+  await Withdrawal.deleteMany({});
+  await VendorSettlement.deleteMany({});
+  await VendorEarning.collection.deleteMany({});
   await CommissionRule.deleteMany({});
   await AttributedSale.deleteMany({});
   await Transaction.deleteMany({});
@@ -200,6 +221,13 @@ after(async () => {
   if (server) await new Promise((resolve) => server.close(resolve));
   await mongoose.connect(testUri).catch(() => {});
   await CommissionLedger.deleteMany({});
+  await RecoveryExposure.deleteMany({});
+  await RecoveryEntry.collection.deleteMany({});
+  await RefundConfirmation.collection.deleteMany({});
+  await RefundRecord.collection.deleteMany({});
+  await Withdrawal.deleteMany({});
+  await VendorSettlement.deleteMany({});
+  await VendorEarning.collection.deleteMany({});
   await CommissionRule.deleteMany({});
   await AttributedSale.deleteMany({});
   await Transaction.deleteMany({});
@@ -214,7 +242,7 @@ after(async () => {
   await mongoose.disconnect();
 });
 
-test("partial refund keeps purchase verified and records cumulative amount", async () => {
+test("invalid refund webhook signature leaves financial records unchanged", async () => {
   const response = await fetch(`${baseUrl}/api/webhooks/paystack`, {
     method: "POST",
     headers: {
@@ -227,6 +255,12 @@ test("partial refund keeps purchase verified and records cumulative amount", asy
     }),
   });
   assert.equal(response.status, 401);
+  const transaction = await Transaction.findById(fixtures.transaction._id);
+  assert.equal(transaction.refundedAmount, 0);
+  assert.equal(
+    await RefundRecord.countDocuments({ purchase: fixtures.purchase._id }),
+    0
+  );
 });
 
 test("full refund reverses unpaid commission once", async () => {
@@ -257,14 +291,170 @@ test("full refund reverses unpaid commission once", async () => {
   assert.ok(saved.reversalReference);
 });
 
-test("manual refund updates linked purchase and transaction", async () => {
+test("manual refund requires dashboard evidence and updates linked records", async () => {
   const purchase = await Purchase.findById(fixtures.purchase._id);
   if (purchase.status === "refunded") {
     await Purchase.updateOne(
       { _id: purchase._id },
-      { $set: { status: "verified", refundStatus: "none" } }
+      { $set: { status: "verified", refundStatus: "none", refundedAmount: 0 } }
     );
   }
+  await Transaction.updateOne(
+    { _id: fixtures.transaction._id },
+    {
+      $set: {
+        status: "success",
+        refundStatus: "none",
+        refundedAmount: 0,
+        processedRefundIds: [],
+      },
+    }
+  );
+  await AttributedSale.updateOne(
+    { _id: fixtures.sale._id },
+    { $set: { status: "successful", reversedAt: null } }
+  );
+  await CommissionLedger.updateOne(
+    { _id: fixtures.ledger._id },
+    { $set: { status: "available", reversalReference: null } }
+  );
+  const vendorEarning = await VendorEarning.create({
+    vendor: fixtures.vendor._id,
+    purchase: purchase._id,
+    transaction: fixtures.transaction._id,
+    kind: "sale_gross",
+    amountKobo: 1000000,
+    currency: "NGN",
+    idempotencyKey: `sale:${fixtures.transaction._id}`,
+  });
+  await Withdrawal.create({
+    user: fixtures.affiliateUser._id,
+    affiliate: fixtures.affiliate._id,
+    reference: "REFUND-PAID-WITHDRAWAL",
+    idempotencyKey: "REFUND-PAID-WITHDRAWAL",
+    amountKobo: 200000,
+    currency: "NGN",
+    status: "paid",
+    bankBeneficiary: new mongoose.Types.ObjectId(),
+    beneficiarySnapshot: {
+      bankName: "Test Bank",
+      bankCode: "000",
+      accountName: "Test Beneficiary",
+      accountLastFour: "0000",
+    },
+    allocations: [{
+      commissionLedger: fixtures.ledger._id,
+      amountKobo: 200000,
+    }],
+  });
+  await VendorSettlement.create({
+    vendor: fixtures.vendor._id,
+    reference: "REFUND-PAID-SETTLEMENT",
+    idempotencyKey: "REFUND-PAID-SETTLEMENT",
+    amountKobo: 1000000,
+    currency: "NGN",
+    status: "paid",
+    allocations: [{
+      vendorEarning: vendorEarning._id,
+      amountKobo: 1000000,
+    }],
+  });
+  const confirmation = {
+    providerRefundReference: "PAYSTACK-REFUND-001",
+    amountKobo: 1000000,
+    currency: "NGN",
+    processedAt: new Date(Date.now() - 1000).toISOString(),
+    evidenceReference: "DASHBOARD-REFUND-001",
+    reason: "Confirmed against the Paystack Dashboard.",
+  };
+  const denied = await request(
+    `/api/admin/purchases/${purchase._id}/refunds/confirm`,
+    { method: "POST", token: tokenFor(fixtures.customer), body: confirmation }
+  );
+  assert.equal(denied.status, 403);
+  const missingEvidence = await request(
+    `/api/admin/purchases/${purchase._id}/refunds/confirm`,
+    {
+      method: "POST",
+      token: tokenFor(fixtures.admin),
+      body: { ...confirmation, evidenceReference: undefined },
+    }
+  );
+  assert.equal(missingEvidence.status, 400);
+  const response = await request(
+    `/api/admin/purchases/${purchase._id}/refunds/confirm`,
+    { method: "POST", token: tokenFor(fixtures.admin), body: confirmation }
+  );
+  assert.equal(response.status, 201);
+  const transaction = await Transaction.findById(fixtures.transaction._id);
+  assert.equal(transaction.status, "refunded");
+  assert.equal(transaction.refundedAmount, 1000000);
+  assert.equal(await RefundRecord.countDocuments({ purchase: purchase._id }), 1);
+  assert.equal(
+    await RefundConfirmation.countDocuments({ purchase: purchase._id }),
+    1
+  );
+  assert.equal(
+    await RecoveryExposure.countDocuments({ purchase: purchase._id }),
+    2
+  );
+  const duplicateManual = await request(
+    `/api/admin/purchases/${purchase._id}/refunds/confirm`,
+    { method: "POST", token: tokenFor(fixtures.admin), body: confirmation }
+  );
+  assert.equal(duplicateManual.status, 200);
+  assert.equal(
+    await RefundConfirmation.countDocuments({ purchase: purchase._id }),
+    1
+  );
+
+  const duplicateWebhook = await (
+    await import("../src/services/refund.service.js")
+  ).processPaystackRefund({
+    providerReference: fixtures.transaction.providerReference,
+    providerRefundReference: "PAYSTACK-REFUND-001",
+    amountKobo: 1000000,
+    currency: "NGN",
+    processedAt: new Date(Date.now() - 1000),
+  });
+  assert.equal(duplicateWebhook.duplicate, true);
+  assert.equal(
+    (await Transaction.findById(fixtures.transaction._id)).refundedAmount,
+    1000000
+  );
+
+  const exposures = await RecoveryExposure.find({ purchase: purchase._id });
+  const approval = await request(
+    `/api/admin/recovery-exposures/${exposures[0]._id}/approve`,
+    {
+      method: "PATCH",
+      token: tokenFor(fixtures.admin),
+      body: { reason: "Approved for evidence-based reconciliation." },
+    }
+  );
+  assert.equal(approval.status, 200);
+  const recovery = await request(
+    `/api/admin/recovery-exposures/${exposures[0]._id}/entries`,
+    {
+      method: "POST",
+      token: tokenFor(fixtures.admin),
+      body: {
+        recoveryReference: "RECOVERY-REFUND-001",
+        amountKobo: exposures[0].exposureKobo,
+        currency: "NGN",
+        evidenceReference: "RECOVERY-EVIDENCE-001",
+        reason: "Manually reconciled against the external record.",
+      },
+    }
+  );
+  assert.equal(recovery.status, 201);
+  assert.equal(
+    (await RecoveryExposure.findById(exposures[0]._id)).status,
+    "closed"
+  );
+});
+
+test("status-only purchase endpoint rejects refund completion", async () => {
   const response = await fetch(`${baseUrl}/api/purchases/${fixtures.purchase._id}/status`, {
     method: "PATCH",
     headers: {
@@ -273,9 +463,7 @@ test("manual refund updates linked purchase and transaction", async () => {
     },
     body: JSON.stringify({ status: "refunded" }),
   });
-  assert.equal(response.status, 200);
-  const transaction = await Transaction.findById(fixtures.transaction._id);
-  assert.equal(transaction.status, "refunded");
+  assert.equal(response.status, 400);
 });
 
 test("paid commission remains reversed after full refund", async () => {

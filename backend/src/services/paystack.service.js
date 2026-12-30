@@ -2,6 +2,38 @@ import crypto from "node:crypto";
 
 const PAYSTACK_API = "https://api.paystack.co";
 
+const getPaystackBaseUrl = () => {
+  const configured = process.env.PAYSTACK_API_BASE_URL || PAYSTACK_API;
+  let url;
+  try {
+    url = new URL(configured);
+  } catch {
+    throw new Error("Invalid Paystack API base URL.");
+  }
+
+  const testLoopback =
+    process.env.NODE_ENV === "test" &&
+    ["127.0.0.1", "localhost", "::1"].includes(url.hostname) &&
+    url.protocol === "http:";
+  const productionPaystack =
+    url.protocol === "https:" &&
+    url.hostname === "api.paystack.co" &&
+    !url.port &&
+    !url.username &&
+    !url.password &&
+    (url.pathname === "/" || url.pathname === "") &&
+    !url.search &&
+    !url.hash;
+  if (!testLoopback && !productionPaystack) {
+    throw new Error("Paystack API base URL is not permitted.");
+  }
+  return url.origin;
+};
+
+export const validatePaystackApiConfiguration = () => {
+  getPaystackBaseUrl();
+};
+
 const getSecret = () => {
   const secret = process.env.PAYSTACK_SECRET_KEY?.trim();
   if (!secret) throw new Error("Paystack is not configured.");
@@ -14,6 +46,7 @@ const gatewayFetch = async (url, options = {}) => {
   try {
     return await fetch(url, {
       ...options,
+      redirect: "error",
       signal: controller.signal,
       headers: {
         Authorization: `Bearer ${getSecret()}`,
@@ -33,7 +66,7 @@ export const initializePaystackTransaction = async ({
   reference,
   callbackUrl,
 }) => {
-  const baseUrl = process.env.PAYSTACK_API_BASE_URL || PAYSTACK_API;
+  const baseUrl = getPaystackBaseUrl();
   const payload = {
     email,
     amount,
@@ -61,7 +94,7 @@ export const initializePaystackTransaction = async ({
 };
 
 export const verifyPaystackTransaction = async (reference) => {
-  const baseUrl = process.env.PAYSTACK_API_BASE_URL || PAYSTACK_API;
+  const baseUrl = getPaystackBaseUrl();
   const response = await gatewayFetch(
     `${baseUrl}/transaction/verify/${encodeURIComponent(reference)}`
   );

@@ -6,5 +6,5 @@ export const createPurchaseSchema = z.object({
 }).strict();
 
 export const refundPurchaseSchema = z.object({
-  status: z.enum(["refunded", "revoked"]),
+  status: z.literal("revoked"),
 }).strict();

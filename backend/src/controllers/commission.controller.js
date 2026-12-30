@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import CommissionRule from "../models/commissionRule.model.js";
+import { decimalIntegerToBigInt } from "../utils/financial-amount.js";
 import CommissionLedger from "../models/commissionLedger.model.js";
 import Affiliate from "../models/affiliate.model.js";
 import User from "../models/user.model.js";
@@ -9,6 +10,7 @@ import {
   createCommissionRuleSchema,
   updateCommissionRuleSchema,
 } from "../validators/commission.validator.js";
+import { withAdminAuditTransaction } from "../services/admin-audit.service.js";
 
 const parsePagination = (query) => {
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
@@ -37,20 +39,6 @@ export const createCommissionRule = async (req, res, next) => {
         success: false,
         message: "Commission basis must be gross or net.",
       });
-    }
-
-    if (parsed.data.isActive === true) {
-      await CommissionRule.updateMany(
-        {
-          saleAffiliateRole: parsed.data.saleAffiliateRole,
-          beneficiaryRole: parsed.data.beneficiaryRole,
-          beneficiaryAffiliate: parsed.data.beneficiaryAffiliateId
-            ? new mongoose.Types.ObjectId(parsed.data.beneficiaryAffiliateId)
-            : null,
-          isActive: true,
-        },
-        { $set: { isActive: false, updatedBy: req.user._id } }
-      );
     }
 
     if (parsed.data.beneficiaryAffiliateId) {
@@ -97,40 +85,105 @@ export const createCommissionRule = async (req, res, next) => {
     const identity = {
       saleAffiliateRole: parsed.data.saleAffiliateRole,
       beneficiaryRole: parsed.data.beneficiaryRole,
-      beneficiaryAffiliate: parsed.data.beneficiaryAffiliateId || null,
-      beneficiaryUser: parsed.data.beneficiaryUserId || null,
+      beneficiaryAffiliate: parsed.data.beneficiaryAffiliateId
+        ? new mongoose.Types.ObjectId(parsed.data.beneficiaryAffiliateId)
+        : null,
+      beneficiaryUser: parsed.data.beneficiaryUserId
+        ? new mongoose.Types.ObjectId(parsed.data.beneficiaryUserId)
+        : null,
     };
-    const latest = await CommissionRule.findOne(identity).sort({ version: -1 });
-    const nextVersion = latest ? latest.version + 1 : 1;
-
-    if (parsed.data.isActive === true) {
-      await CommissionRule.updateMany(
-        { ...identity, isActive: true },
-        { $set: { isActive: false, updatedBy: req.user._id } }
-      );
+    const requestTime = new Date();
+    const effectiveAt = parsed.data.effectiveAt
+      ? new Date(parsed.data.effectiveAt)
+      : requestTime;
+    if (parsed.data.effectiveAt && effectiveAt < requestTime) {
+      return res.status(400).json({
+        success: false,
+        message: "Commission rules cannot be made effective retroactively.",
+      });
     }
 
-    const rule = await CommissionRule.create({
-      saleAffiliateRole: parsed.data.saleAffiliateRole,
-      beneficiaryRole: parsed.data.beneficiaryRole,
-      beneficiaryAffiliate: parsed.data.beneficiaryAffiliateId || null,
-      beneficiaryUser: parsed.data.beneficiaryUserId || null,
-      percentage: parsed.data.percentage,
-      basis: parsed.data.basis,
-      effectiveAt: parsed.data.effectiveAt
-        ? new Date(parsed.data.effectiveAt)
-        : new Date(),
-      isActive: parsed.data.isActive === true,
-      version: nextVersion,
-      createdBy: req.user._id,
-      updatedBy: req.user._id,
+    const isActive = parsed.data.isActive === true;
+    const rule = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "commission_rule.created",
+      reason: "Commission rule created.",
+      mutate: async (session) => {
+        const latest = await CommissionRule.findOne(identity)
+          .sort({ version: -1 })
+          .session(session);
+        if (latest && effectiveAt <= latest.effectiveAt) {
+          const error = new Error(
+            "Commission rule effective dates must follow the existing rule history."
+          );
+          error.statusCode = 409;
+          throw error;
+        }
+        await CommissionRule.updateMany(
+          { ...identity, isActive: true },
+          {
+            $set: {
+              isActive: false,
+              enabledForPeriod: true,
+              effectiveUntil: effectiveAt,
+              updatedBy: req.user._id,
+            },
+          },
+          { session }
+        );
+        const [created] = await CommissionRule.create(
+          [
+            {
+              ...identity,
+              percentage: parsed.data.percentage,
+              basis: parsed.data.basis,
+              effectiveAt,
+              effectiveUntil: null,
+              enabledForPeriod: isActive,
+              isActive,
+              version: latest ? latest.version + 1 : 1,
+              createdBy: req.user._id,
+              updatedBy: req.user._id,
+            },
+          ],
+          { session }
+        );
+        return {
+          targetResourceType: "commission_rule",
+          targetResourceId: created._id,
+          previousValue: latest
+            ? {
+                ruleId: latest._id,
+                version: latest.version,
+                isActive: latest.isActive,
+                effectiveAt: latest.effectiveAt,
+                effectiveUntil: latest.effectiveUntil,
+              }
+            : { exists: false },
+          newValue: {
+            ruleId: created._id,
+            version: created.version,
+            saleAffiliateRole: created.saleAffiliateRole,
+            beneficiaryRole: created.beneficiaryRole,
+            beneficiaryAffiliate: created.beneficiaryAffiliate,
+            beneficiaryUser: created.beneficiaryUser,
+            percentage: created.percentage,
+            basis: created.basis,
+            effectiveAt: created.effectiveAt,
+            enabledForPeriod: created.enabledForPeriod,
+          },
+          response: created,
+        };
+      },
     });
-
     return res.status(201).json({
       success: true,
       data: { rule },
     });
   } catch (error) {
+    if (error.statusCode === 409) {
+      return res.status(409).json({ success: false, message: error.message });
+    }
     if (error?.code === 11000) {
       return res.status(409).json({
         success: false,
@@ -198,7 +251,6 @@ export const updateCommissionRule = async (req, res, next) => {
       });
     }
 
-    const newVersion = rule.version + 1;
     const nextIsActive =
       parsed.data.isActive !== undefined
         ? parsed.data.isActive
@@ -214,40 +266,99 @@ export const updateCommissionRule = async (req, res, next) => {
       });
     }
 
-    if (nextIsActive) {
-      await CommissionRule.updateMany(
-        {
-          saleAffiliateRole: rule.saleAffiliateRole,
-          beneficiaryRole: rule.beneficiaryRole,
-          beneficiaryAffiliate: rule.beneficiaryAffiliate,
-          beneficiaryUser: rule.beneficiaryUser,
-          isActive: true,
-        },
-        { $set: { isActive: false, updatedBy: req.user._id } }
-      );
+    const effectiveAt = parsed.data.effectiveAt
+      ? new Date(parsed.data.effectiveAt)
+      : new Date(Math.max(Date.now(), rule.effectiveAt.getTime() + 1));
+    if (
+      (parsed.data.effectiveAt && effectiveAt.getTime() < Date.now()) ||
+      effectiveAt <= rule.effectiveAt
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Commission rule versions must have a future effective date.",
+      });
     }
 
-    const next = await CommissionRule.create({
-        saleAffiliateRole: rule.saleAffiliateRole,
-        beneficiaryRole: rule.beneficiaryRole,
-        beneficiaryAffiliate: rule.beneficiaryAffiliate,
-        beneficiaryUser: rule.beneficiaryUser,
-        percentage:
-          parsed.data.percentage !== undefined
-            ? parsed.data.percentage
-            : rule.percentage,
-        basis:
-          parsed.data.basis !== undefined
-            ? parsed.data.basis
-            : rule.basis,
-        effectiveAt:
-          parsed.data.effectiveAt
-            ? new Date(parsed.data.effectiveAt)
-            : rule.effectiveAt,
-        isActive: nextIsActive,
-        version: newVersion,
-        createdBy: rule.createdBy,
-        updatedBy: req.user._id,
+    const identity = {
+      saleAffiliateRole: rule.saleAffiliateRole,
+      beneficiaryRole: rule.beneficiaryRole,
+      beneficiaryAffiliate: rule.beneficiaryAffiliate,
+      beneficiaryUser: rule.beneficiaryUser,
+    };
+    const next = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "commission_rule.version_created",
+      reason: "Commission rule version created.",
+      mutate: async (session) => {
+        const current = await CommissionRule.findById(rule._id).session(session);
+        const latest = await CommissionRule.findOne(identity)
+          .sort({ version: -1 })
+          .session(session);
+        if (!current || !latest || String(latest._id) !== String(current._id)) {
+          const error = new Error("Commission rule changed concurrently.");
+          error.statusCode = 409;
+          throw error;
+        }
+        if (effectiveAt <= latest.effectiveAt) {
+          const error = new Error(
+            "Commission rule effective dates must follow the existing rule history."
+          );
+          error.statusCode = 409;
+          throw error;
+        }
+
+        await CommissionRule.updateMany(
+          { ...identity, isActive: true },
+          {
+            $set: {
+              isActive: false,
+              enabledForPeriod: true,
+              effectiveUntil: effectiveAt,
+              updatedBy: req.user._id,
+            },
+          },
+          { session }
+        );
+        const [created] = await CommissionRule.create(
+          [
+            {
+              ...identity,
+              percentage: parsed.data.percentage ?? current.percentage,
+              basis: parsed.data.basis ?? current.basis,
+              effectiveAt,
+              effectiveUntil: null,
+              enabledForPeriod: nextIsActive,
+              isActive: nextIsActive,
+              version: latest.version + 1,
+              createdBy: current.createdBy,
+              updatedBy: req.user._id,
+            },
+          ],
+          { session }
+        );
+        return {
+          targetResourceType: "commission_rule",
+          targetResourceId: created._id,
+          previousValue: {
+            ruleId: current._id,
+            version: current.version,
+            percentage: current.percentage,
+            basis: current.basis,
+            effectiveAt: current.effectiveAt,
+            effectiveUntil: current.effectiveUntil,
+            enabledForPeriod: current.enabledForPeriod,
+          },
+          newValue: {
+            ruleId: created._id,
+            version: created.version,
+            percentage: created.percentage,
+            basis: created.basis,
+            effectiveAt: created.effectiveAt,
+            enabledForPeriod: created.enabledForPeriod,
+          },
+          response: created,
+        };
+      },
     });
 
     return res.status(200).json({
@@ -255,6 +366,9 @@ export const updateCommissionRule = async (req, res, next) => {
       data: { rule: next },
     });
   } catch (error) {
+    if (error.statusCode === 409) {
+      return res.status(409).json({ success: false, message: error.message });
+    }
     next(error);
   }
 };
@@ -327,16 +441,21 @@ export const getMyCommissionSummary = async (req, res, next) => {
       "cancelled",
       "failed",
     ];
-    const entries = await CommissionLedger.find({
-      beneficiaryUser: req.user._id,
-    }).select("status commissionAmount");
-
     const summary = Object.fromEntries(statuses.map((status) => [status, "0"]));
-    for (const entry of entries) {
-      if (Object.prototype.hasOwnProperty.call(summary, entry.status)) {
-        summary[entry.status] = (
-          BigInt(summary[entry.status]) +
-          BigInt(entry.commissionAmount)
+    const rows = await CommissionLedger.aggregate([
+      { $match: { beneficiaryUser: new mongoose.Types.ObjectId(req.user._id) } },
+      {
+        $group: {
+          _id: "$status",
+          amount: { $sum: { $toDecimal: "$commissionAmount" } },
+        },
+      },
+    ]);
+    for (const row of rows) {
+      if (Object.prototype.hasOwnProperty.call(summary, row._id)) {
+        summary[row._id] = decimalIntegerToBigInt(
+          row.amount,
+          "commission"
         ).toString();
       }
     }
@@ -420,21 +539,59 @@ export const getAdminCommissionById = async (req, res, next) => {
 
 export const reconcileAttributedSales = async (req, res, next) => {
   try {
-    const sales = await AttributedSale.find({ status: "successful" })
-      .sort({ createdAt: -1 })
-      .limit(500);
+    const rawLimit =
+      req.query.limit === undefined
+        ? 100
+        : /^\d+$/.test(String(req.query.limit))
+          ? Number(req.query.limit)
+          : Number.NaN;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "Reconciliation limit must be between 1 and 500.",
+      });
+    }
+    if (
+      req.query.after &&
+      !mongoose.isValidObjectId(req.query.after)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid reconciliation cursor.",
+      });
+    }
+    const filter = { status: "successful" };
+    if (req.query.after) {
+      filter._id = { $gt: new mongoose.Types.ObjectId(req.query.after) };
+    }
+    const sales = await AttributedSale.find(filter)
+      .sort({ _id: 1 })
+      .limit(rawLimit);
     let reconciled = 0;
     let created = 0;
+    const issues = [];
     for (const sale of sales) {
       const result = await calculateAttributedSaleCommissions({
         attributedSaleId: sale._id,
       });
       reconciled += 1;
       created += result.created || 0;
+      if (
+        result.reason &&
+        result.reason !== "Commission ledger already exists."
+      ) {
+        issues.push({ attributedSaleId: sale._id, reason: result.reason });
+      }
     }
     return res.status(200).json({
       success: true,
-      data: { reconciled, created },
+      data: {
+        reconciled,
+        created,
+        issues,
+        nextAfter:
+          sales.length === rawLimit ? sales[sales.length - 1]._id : null,
+      },
     });
   } catch (error) {
     next(error);
@@ -443,9 +600,6 @@ export const reconcileAttributedSales = async (req, res, next) => {
 
 export const getAdminCommissionSummary = async (req, res, next) => {
   try {
-    const entries = await CommissionLedger.find({}).select(
-      "status commissionAmount beneficiaryRole"
-    );
     const summary = {
       pending: "0",
       approved: "0",
@@ -457,18 +611,28 @@ export const getAdminCommissionSummary = async (req, res, next) => {
       failed: "0",
       byAffiliateRole: {},
     };
-    for (const entry of entries) {
-      if (Object.prototype.hasOwnProperty.call(summary, entry.status)) {
-        summary[entry.status] = (
-          BigInt(summary[entry.status]) +
-          BigInt(entry.commissionAmount)
+    const rows = await CommissionLedger.aggregate([
+      {
+        $group: {
+          _id: { status: "$status", role: "$beneficiaryRole" },
+          amount: { $sum: { $toDecimal: "$commissionAmount" } },
+        },
+      },
+    ]);
+    for (const row of rows) {
+      const status = row._id.status;
+      const role = row._id.role;
+      const amount = decimalIntegerToBigInt(row.amount, "commission");
+      if (Object.prototype.hasOwnProperty.call(summary, status)) {
+        summary[status] = (
+          BigInt(summary[status]) + amount
         ).toString();
       }
-      if (entry.beneficiaryRole.endsWith("_affiliate")) {
-        summary.byAffiliateRole[entry.beneficiaryRole] =
+      if (role.endsWith("_affiliate")) {
+        summary.byAffiliateRole[role] =
           (
-            BigInt(summary.byAffiliateRole[entry.beneficiaryRole] || "0") +
-            BigInt(entry.commissionAmount)
+            BigInt(summary.byAffiliateRole[role] || "0") +
+            amount
           ).toString();
       }
     }

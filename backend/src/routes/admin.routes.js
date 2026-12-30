@@ -74,6 +74,13 @@ import {
   revokeAdminUserSession,
   revokeAdminUserSessions,
 } from "../controllers/session.controller.js";
+import { confirmAdminRefund } from "../controllers/refund.controller.js";
+import {
+  approveAdminRecoveryExposure,
+  createAdminRecoveryEntry,
+  getAdminRecoveryExposure,
+  getAdminRecoveryExposures,
+} from "../controllers/recovery.controller.js";
 
 const router = express.Router();
 
@@ -83,6 +90,38 @@ router.get(
   protect,
   authorizeRoles("admin"),
   getAdminDashboard
+);
+
+router.post(
+  "/purchases/:purchaseId/refunds/confirm",
+  protect,
+  authorizeRoles("admin"),
+  confirmAdminRefund
+);
+
+router.get(
+  "/recovery-exposures",
+  protect,
+  authorizeRoles("admin"),
+  getAdminRecoveryExposures
+);
+router.get(
+  "/recovery-exposures/:id",
+  protect,
+  authorizeRoles("admin"),
+  getAdminRecoveryExposure
+);
+router.patch(
+  "/recovery-exposures/:id/approve",
+  protect,
+  authorizeRoles("admin"),
+  approveAdminRecoveryExposure
+);
+router.post(
+  "/recovery-exposures/:id/entries",
+  protect,
+  authorizeRoles("admin"),
+  createAdminRecoveryEntry
 );
 
 router.get(

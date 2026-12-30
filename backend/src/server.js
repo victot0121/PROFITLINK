@@ -1,18 +1,40 @@
-import dotenv from "dotenv";
-import dns from "node:dns";
-import { fileURLToPath } from "node:url";
-
-const envPath = fileURLToPath(new URL("./.env", import.meta.url));
-dotenv.config({ path: envPath });
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
-
-import app from "./app.js";
-import connectDB from "./config/database.js";
+import "./config/load-env.js";
 
 const PORT = process.env.PORT || 5000;
 
+if (process.env.NODE_ENV?.trim().toLowerCase() === "test") {
+  console.error("Server startup failed: server.js cannot run in test mode.");
+  process.exit(1);
+}
+
+const [
+  { default: app },
+  { default: connectDB },
+  { getFinancialCurrency },
+  { validatePaystackApiConfiguration },
+] = await Promise.all([
+  import("./app.js"),
+  import("./config/database.js"),
+  import("./config/financial-currency.js"),
+  import("./services/paystack.service.js"),
+]);
+
 if (!process.env.JWT_SECRET) {
   console.error("Server startup failed: JWT_SECRET is not configured.");
+  process.exit(1);
+}
+
+if (!getFinancialCurrency()) {
+  console.error(
+    "Server startup failed: purchase and payment currency configuration is invalid."
+  );
+  process.exit(1);
+}
+
+try {
+  validatePaystackApiConfiguration();
+} catch {
+  console.error("Server startup failed: Paystack API configuration is invalid.");
   process.exit(1);
 }
 

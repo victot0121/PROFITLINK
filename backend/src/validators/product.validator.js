@@ -1,10 +1,17 @@
 import { z } from "zod";
+import { isRepresentableKoboAmount } from "../utils/financial-amount.js";
 
 const commonFields = {
   title: z.string().trim().min(3).max(150),
   description: z.string().trim().min(20).max(10000),
   shortDescription: z.string().trim().max(500).optional(),
-  price: z.number().finite().nonnegative(),
+  price: z
+    .number()
+    .finite()
+    .nonnegative()
+    .refine(isRepresentableKoboAmount, {
+      message: "Price must be representable as integer kobo.",
+    }),
   category: z.string().trim().min(2).max(100).optional(),
   categoryId: z.string().trim().length(24).optional(),
   productType: z.enum(["ebook", "course", "video", "software", "template", "other"]),

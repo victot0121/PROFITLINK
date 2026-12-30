@@ -1,9 +1,11 @@
 import express from "express";
 import { protect } from "../middlewares/auth.middleware.js";
-import { authorizeRoles } from "../middlewares/role.middleware.js";
+import {
+  authorizeRoles,
+  PURCHASER_ROLES,
+} from "../middlewares/role.middleware.js";
 import {
   createPurchase,
-  verifyPurchaseForTesting,
   getMyPurchases,
   downloadPurchasedProduct,
   getPurchaseDownloadHistory,
@@ -12,15 +14,8 @@ import {
 
 const router = express.Router();
 
-router.post("/", protect, authorizeRoles("customer"), createPurchase);
-router.get("/my", protect, authorizeRoles("customer"), getMyPurchases);
-
-router.patch(
-  "/:id/verify",
-  protect,
-  authorizeRoles("admin"),
-  verifyPurchaseForTesting
-);
+router.post("/", protect, authorizeRoles(...PURCHASER_ROLES), createPurchase);
+router.get("/my", protect, authorizeRoles(...PURCHASER_ROLES), getMyPurchases);
 
 router.patch(
   "/:id/status",
@@ -32,7 +27,7 @@ router.patch(
 router.get(
   "/:id/download",
   protect,
-  authorizeRoles("customer"),
+  authorizeRoles(...PURCHASER_ROLES),
   downloadPurchasedProduct
 );
 

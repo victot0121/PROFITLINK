@@ -2,7 +2,9 @@ import mongoose from "mongoose";
 import Product from "../models/product.model.js";
 import Vendor from "../models/vendor.model.js";
 import Category from "../models/category.model.js";
+import Purchase from "../models/purchase.model.js";
 import { deleteStoredObject } from "../services/storage.service.js";
+import { withAdminAuditTransaction } from "../services/admin-audit.service.js";
 import {
   createProductSchema,
   updateProductSchema,
@@ -226,6 +228,23 @@ export const updateProduct = async (req, res, next) => {
       });
     }
 
+    const historicalPurchase = await Purchase.exists({
+      product: product._id,
+      status: { $in: ["pending", "verified", "refunded", "revoked"] },
+    });
+    if (historicalPurchase) {
+      product.status = "archived";
+      product.rejectionReason = "";
+      product.reviewedBy = null;
+      product.reviewedAt = null;
+      await product.save();
+      return res.status(200).json({
+        success: true,
+        message: "Product archived to preserve existing purchase records.",
+        data: { product },
+      });
+    }
+
     if (parsed.data.title) {
       parsed.data.slug = createSlug(parsed.data.title);
     }
@@ -355,6 +374,14 @@ export const getAllProducts = async (req, res, next) => {
       }
     }
 
+    const activeVendors = await Vendor.find({
+      status: "approved",
+    }).populate("user", "status");
+    const activeVendorIds = activeVendors
+      .filter((vendor) => vendor.user?.status === "active")
+      .map((vendor) => vendor._id);
+    filter.vendor = { $in: activeVendorIds };
+
     const [products, total] = await Promise.all([
       Product.find(filter)
         .populate("vendor", "businessName status")
@@ -446,32 +473,54 @@ export const reviewProduct = async (req, res, next) => {
       });
     }
 
-    const product = await Product.findById(req.params.id);
+    const product = await withAdminAuditTransaction({
+      adminUserId: req.user._id,
+      action: "product.reviewed",
+      reason:
+        parsed.data.rejectionReason ||
+        `Product ${parsed.data.status} by administrator.`,
+      mutate: async (session) => {
+        const product = await Product.findById(req.params.id).session(session);
+        if (!product) {
+          const error = new Error("Product not found.");
+          error.statusCode = 404;
+          throw error;
+        }
+        if (product.status === "archived") {
+          const error = new Error("Archived products cannot be reviewed.");
+          error.statusCode = 409;
+          throw error;
+        }
 
-    if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: "Product not found.",
-      });
-    }
-
-    if (product.status === "archived") {
-      return res.status(409).json({
-        success: false,
-        message: "Archived products cannot be reviewed.",
-      });
-    }
-
-    product.status =
-      parsed.data.status === "approved" ? "approved" : "rejected";
-    product.rejectionReason =
-      parsed.data.status === "rejected"
-        ? parsed.data.rejectionReason
-        : "";
-    product.reviewedBy = req.user._id;
-    product.reviewedAt = new Date();
-
-    await product.save();
+        const previousValue = {
+          status: product.status,
+          rejectionReason: product.rejectionReason,
+          reviewedBy: product.reviewedBy,
+          reviewedAt: product.reviewedAt,
+        };
+        product.status = parsed.data.status;
+        product.rejectionReason =
+          parsed.data.status === "rejected"
+            ? parsed.data.rejectionReason
+            : "";
+        product.reviewedBy = req.user._id;
+        product.reviewedAt = new Date();
+        await product.save({ session });
+        return {
+          targetVendor: product.vendor,
+          targetResourceType: "product",
+          targetResourceId: product._id,
+          previousValue,
+          newValue: {
+            status: product.status,
+            rejectionReason: product.rejectionReason,
+            reviewedBy: product.reviewedBy,
+            reviewedAt: product.reviewedAt,
+          },
+          response: product,
+        };
+      },
+    });
 
     return res.status(200).json({
       success: true,
@@ -479,6 +528,12 @@ export const reviewProduct = async (req, res, next) => {
       data: { product },
     });
   } catch (error) {
+    if (Number.isInteger(error.statusCode) && error.statusCode >= 400) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     next(error);
   }
 };

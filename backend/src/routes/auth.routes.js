@@ -1,5 +1,6 @@
 
 import express from "express";
+import crypto from "node:crypto";
 import { rateLimit } from "express-rate-limit";
 import {
   changePassword,
@@ -19,66 +20,104 @@ import {
   refreshSession,
   revokeMySession,
 } from "../controllers/session.controller.js";
+import { MongoRateLimitStore } from "../services/mongo-rate-limit.store.js";
+import { hashedClientAddressKey } from "../services/rate-limit-key.js";
 
 const router = express.Router();
-const resendVerificationLimiter = rateLimit({
+const hashKey = (value) =>
+  crypto.createHash("sha256").update(value).digest("hex");
+const loginAccountKey = (req) =>
+  `account:${hashKey(String(req.body?.email || "").trim().toLowerCase())}`;
+const loginAddressKey = (req) =>
+  `address:${hashedClientAddressKey(req)}`;
+const limiter = ({
+  prefix,
+  keyGenerator = hashedClientAddressKey,
+  validate = {},
+  ...options
+}) =>
+  rateLimit({
+    ...options,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator,
+    validate: { ...validate, keyGeneratorIpFallback: false },
+    store: new MongoRateLimitStore(prefix),
+  });
+const resendVerificationLimiter = limiter({
+  prefix: "auth-resend-verification",
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many recovery requests. Please try again later.",
   },
 });
-const forgotPasswordLimiter = rateLimit({
+const forgotPasswordLimiter = limiter({
+  prefix: "auth-forgot-password",
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many recovery requests. Please try again later.",
   },
 });
-const emailVerificationLimiter = rateLimit({
+const emailVerificationLimiter = limiter({
+  prefix: "auth-email-verification",
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many token submissions. Please try again later.",
   },
 });
-const passwordResetLimiter = rateLimit({
+const passwordResetLimiter = limiter({
+  prefix: "auth-password-reset",
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many token submissions. Please try again later.",
   },
 });
-const passwordChangeLimiter = rateLimit({
+const passwordChangeLimiter = limiter({
+  prefix: "auth-password-change",
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many password change attempts. Please try again later.",
   },
 });
-const refreshLimiter = rateLimit({
+const refreshLimiter = limiter({
+  prefix: "auth-refresh",
   windowMs: 15 * 60 * 1000,
   limit: 20,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many refresh requests. Please try again later.",
+  },
+});
+const loginIpLimiter = limiter({
+  prefix: "auth-login-ip",
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  keyGenerator: loginAddressKey,
+  validate: { keyGeneratorIpFallback: false },
+  message: {
+    success: false,
+    message: "Too many login attempts. Please try again later.",
+  },
+});
+const loginAccountLimiter = limiter({
+  prefix: "auth-login-account",
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  keyGenerator: loginAccountKey,
+  validate: { keyGeneratorIpFallback: false },
+  message: {
+    success: false,
+    message: "Too many login attempts. Please try again later.",
   },
 });
 
@@ -86,7 +125,7 @@ const refreshLimiter = rateLimit({
 router.post("/register", register);
 
 // User login
-router.post("/login", login);
+router.post("/login", loginIpLimiter, loginAccountLimiter, login);
 
 router.post("/verify-email", emailVerificationLimiter, verifyEmail);
 router.post("/resend-verification", resendVerificationLimiter, resendVerificationEmail);

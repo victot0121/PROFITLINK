@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import Purchase from "../src/models/purchase.model.js";
@@ -24,10 +17,8 @@ import {
   recordVendorSaleEarning,
 } from "../src/services/vendor-settlement.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
 assert(process.env.JWT_SECRET, "JWT_SECRET is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_vendor_settlement_test`;
+const testUri = testDatabaseUri("profitlink_vendor_settlement_test");
 const password = "VendorSettlement123!";
 const originalFlags = {
   enabled: process.env.VENDOR_SETTLEMENTS_ENABLED,
@@ -61,6 +52,15 @@ const request = async (urlPath, { method = "GET", token, body } = {}) => {
 
 const tokenFor = (user) =>
   jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "1h" });
+
+const payoutConfirmation = (payoutReference, amountKobo) => ({
+  payoutReference,
+  amountKobo,
+  currency: "NGN",
+  paymentDate: new Date(Date.now() - 1000).toISOString(),
+  evidenceReference: `DOC-${payoutReference}`,
+  reason: "Confirmed against the bank record.",
+});
 
 const clearFinancials = async () => {
   await VendorSettlement.collection.deleteMany({});
@@ -437,7 +437,7 @@ test("admin controls payouts, duplicate payouts are rejected, and failed payouts
     (await request(`/api/admin/vendor-settlements/${id}/paid`, {
       method: "PATCH",
       token: tokenFor(fixtures.admin),
-      body: { payoutReference: "VENDOR-PAYOUT-001" },
+      body: payoutConfirmation("VENDOR-PAYOUT-001", 400),
     })).status,
     200
   );
@@ -445,7 +445,7 @@ test("admin controls payouts, duplicate payouts are rejected, and failed payouts
     (await request(`/api/admin/vendor-settlements/${id}/paid`, {
       method: "PATCH",
       token: tokenFor(fixtures.admin),
-      body: { payoutReference: "VENDOR-PAYOUT-001" },
+      body: payoutConfirmation("VENDOR-PAYOUT-001", 400),
     })).status,
     409
   );
@@ -526,7 +526,7 @@ test("refund after payout preserves history and reports recovery exposure withou
     (await request(`/api/admin/vendor-settlements/${id}/paid`, {
       method: "PATCH",
       token: tokenFor(fixtures.admin),
-      body: { payoutReference: "VENDOR-PAYOUT-REFUND-001" },
+      body: payoutConfirmation("VENDOR-PAYOUT-REFUND-001", 500),
     })).status,
     200
   );

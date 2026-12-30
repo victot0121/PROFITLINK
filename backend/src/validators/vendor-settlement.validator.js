@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { paidConfirmationSchema } from "./financial-evidence.validator.js";
 
 export const createVendorSettlementSchema = z
   .object({
@@ -19,11 +20,7 @@ export const vendorSettlementRejectionSchema = z
   })
   .strict();
 
-export const vendorSettlementPayoutSchema = z
-  .object({
-    payoutReference: z.string().trim().min(1).max(150),
-  })
-  .strict();
+export const vendorSettlementPayoutSchema = paidConfirmationSchema;
 
 export const vendorSettlementFailureSchema = z
   .object({

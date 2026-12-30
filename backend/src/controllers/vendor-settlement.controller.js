@@ -13,10 +13,12 @@ import {
   createVendorSettlement,
   getVendorEarningsSummary,
   reconcileVendorEarnings,
+  serializeAdminVendorSettlement,
   serializeVendorSettlement,
   transitionVendorSettlement,
   VendorSettlementError,
 } from "../services/vendor-settlement.service.js";
+import { decimalIntegerToBigInt } from "../utils/financial-amount.js";
 
 const parsePagination = (query) => {
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
@@ -60,7 +62,8 @@ const handleError = (res, next, error) => {
 const adminPopulation = (query) =>
   query
     .populate("vendor", "businessName status user")
-    .populate("reviewer", "firstName lastName");
+    .populate("reviewer", "firstName lastName")
+    .populate("paidConfirmedBy", "firstName lastName");
 
 const listStatuses = [
   "pending",
@@ -205,7 +208,7 @@ export const getAdminVendorSettlements = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: {
-        settlements: settlements.map(serializeVendorSettlement),
+        settlements: settlements.map(serializeAdminVendorSettlement),
         pagination: { page, limit, total, pages: Math.ceil(total / limit) },
       },
     });
@@ -233,7 +236,7 @@ export const getAdminVendorSettlementById = async (req, res, next) => {
     }
     return res.status(200).json({
       success: true,
-      data: { settlement: serializeVendorSettlement(settlement) },
+      data: { settlement: serializeAdminVendorSettlement(settlement) },
     });
   } catch (error) {
     return next(error);
@@ -279,12 +282,21 @@ export const processVendorSettlement = async (req, res, next) => {
 export const recordVendorSettlementPaid = async (req, res, next) => {
   const parsed = vendorSettlementPayoutSchema.safeParse(req.body);
   if (!parsed.success) {
-    return validationError(res, "A payout reference is required.", parsed.error);
+    return validationError(
+      res,
+      "Verified payout reference, amount, currency, payment date, evidence, and reason are required.",
+      parsed.error
+    );
   }
   return performAdminTransition(req, res, next, {
     fromStatuses: ["processing"],
     status: "paid",
     payoutReference: parsed.data.payoutReference,
+    amountKobo: parsed.data.amountKobo,
+    currency: parsed.data.currency,
+    paymentDate: new Date(parsed.data.paymentDate),
+    evidenceReference: parsed.data.evidenceReference,
+    reviewNotes: parsed.data.reason,
   });
 };
 
@@ -310,7 +322,7 @@ const performAdminTransition = async (req, res, next, transition) => {
     });
     return res.status(200).json({
       success: true,
-      data: { settlement: serializeVendorSettlement(settlement) },
+      data: { settlement: serializeAdminVendorSettlement(settlement) },
     });
   } catch (error) {
     return handleError(res, next, error);
@@ -336,7 +348,7 @@ export const getAdminVendorSettlementPayouts = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: {
-        payouts: settlements.map(serializeVendorSettlement),
+        payouts: settlements.map(serializeAdminVendorSettlement),
         pagination: { page, limit, total, pages: Math.ceil(total / limit) },
       },
     });
@@ -394,9 +406,25 @@ export const getAdminVendorSettlementSummary = async (req, res, next) => {
     const earningFilter = req.query.vendorId
       ? { vendor: req.query.vendorId, ...dateFilter(req.query) }
       : dateFilter(req.query);
-    const [settlements, earnings] = await Promise.all([
-      VendorSettlement.find(filter).select("status amountKobo"),
-      VendorEarning.find(earningFilter).select("kind amountKobo"),
+    const [settlementRows, earningRows] = await Promise.all([
+      VendorSettlement.aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: "$status",
+            amount: { $sum: { $toDecimal: "$amountKobo" } },
+          },
+        },
+      ]),
+      VendorEarning.aggregate([
+        { $match: earningFilter },
+        {
+          $group: {
+            _id: "$kind",
+            amount: { $sum: { $toDecimal: "$amountKobo" } },
+          },
+        },
+      ]),
     ]);
     const totals = {
       pending: 0n,
@@ -409,18 +437,18 @@ export const getAdminVendorSettlementSummary = async (req, res, next) => {
       grossPaidSales: 0n,
       refundReversals: 0n,
     };
-    for (const settlement of settlements) {
-      if (!Number.isSafeInteger(settlement.amountKobo) || settlement.amountKobo < 0) {
-        throw new Error("Invalid stored settlement amount.");
+    for (const row of settlementRows) {
+      if (Object.prototype.hasOwnProperty.call(totals, row._id)) {
+        totals[row._id] += decimalIntegerToBigInt(
+          row.amount,
+          "settlement"
+        );
       }
-      totals[settlement.status] += BigInt(settlement.amountKobo);
     }
-    for (const earning of earnings) {
-      if (!Number.isSafeInteger(earning.amountKobo) || earning.amountKobo < 0) {
-        throw new Error("Invalid stored vendor earning amount.");
-      }
-      if (earning.kind === "sale_gross") totals.grossPaidSales += BigInt(earning.amountKobo);
-      if (earning.kind === "refund_reversal") totals.refundReversals += BigInt(earning.amountKobo);
+    for (const row of earningRows) {
+      const amount = decimalIntegerToBigInt(row.amount, "vendor earning");
+      if (row._id === "sale_gross") totals.grossPaidSales += amount;
+      if (row._id === "refund_reversal") totals.refundReversals += amount;
     }
     const summary = Object.fromEntries(
       Object.entries(totals).map(([key, value]) => [key, value.toString()])

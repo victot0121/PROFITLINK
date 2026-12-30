@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import AdminAuditLog from "../src/models/adminAuditLog.model.js";
@@ -24,9 +17,7 @@ import Vendor from "../src/models/vendor.model.js";
 import WithdrawalAccount from "../src/models/withdrawalAccount.model.js";
 import VendorSettlementAccount from "../src/models/vendorSettlementAccount.model.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_user_admin_test`;
+const testUri = testDatabaseUri("profitlink_user_admin_test");
 const password = "AdminTestPassword123!";
 
 let server;

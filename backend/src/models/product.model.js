@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { isRepresentableKoboAmount } from "../utils/financial-amount.js";
 
 const storageReferenceSchema = new mongoose.Schema(
   {
@@ -46,6 +47,10 @@ const productSchema = new mongoose.Schema(
       type: Number,
       required: [true, "Product price is required"],
       min: [0, "Product price cannot be negative"],
+      validate: {
+        validator: isRepresentableKoboAmount,
+        message: "Product price must be representable as integer kobo.",
+      },
     },
     category: {
       type: String,

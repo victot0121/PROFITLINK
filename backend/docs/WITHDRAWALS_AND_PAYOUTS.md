@@ -85,6 +85,32 @@ their reservations. A paid payout is immutable through these endpoints.
 All are protected by the existing admin role middleware. Payout references are
 unique when supplied. These endpoints only record an administrator's manually
 completed payout outcome; they do not initiate a transfer or call Paystack.
+Recording `paid` requires the exact reserved integer-kobo amount, NGN currency,
+external payout reference, non-future payment date, evidence reference, and
+reason. The confirmation is written to the immutable audit log in the same
+MongoDB transaction as the payout state change. Admin responses include the
+evidence metadata; affiliate/vendor responses do not expose it.
+
+## Post-payout recovery review
+
+A full refund after a commission withdrawal or vendor settlement has been paid
+creates a source-linked recovery exposure for each matching paid allocation.
+The payout and ledger history are preserved. Exposures do not change balances
+and never trigger an automatic deduction, offset, collection, or transfer.
+
+Admin-only endpoints:
+
+- `GET /api/admin/recovery-exposures` (pagination and status/type/beneficiary filters)
+- `GET /api/admin/recovery-exposures/:id` (includes immutable recovery entries)
+- `PATCH /api/admin/recovery-exposures/:id/approve`
+- `POST /api/admin/recovery-exposures/:id/entries`
+
+An exposure must be explicitly approved before recording a recovery entry.
+Each entry requires a unique external recovery reference, an integer-kobo
+amount no greater than the approved outstanding exposure, NGN currency, an
+evidence reference, and a reason. Entries and admin audit events are immutable
+and transactional; repeated identical entry references are idempotent.
+Recovery is an accounting record only and does not collect or move money.
 
 ## Safety boundaries and next decisions
 

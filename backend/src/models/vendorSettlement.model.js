@@ -89,6 +89,18 @@ const vendorSettlementSchema = new mongoose.Schema(
       maxlength: 150,
       default: undefined,
     },
+    paymentDate: { type: Date, default: null },
+    evidenceReference: {
+      type: String,
+      trim: true,
+      maxlength: 200,
+      default: null,
+    },
+    paidConfirmedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
     approvedAt: { type: Date, default: null },
     processingAt: { type: Date, default: null },
     paidAt: { type: Date, default: null },

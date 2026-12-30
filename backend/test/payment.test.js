@@ -2,16 +2,9 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
@@ -23,14 +16,13 @@ import Download from "../src/models/download.model.js";
 import Transaction from "../src/models/transaction.model.js";
 import WebhookEvent from "../src/models/webhook-event.model.js";
 import VendorEarning from "../src/models/vendorEarning.model.js";
+import RefundRecord from "../src/models/refundRecord.model.js";
 import {
   verifyPaystackWebhookSignature,
   initializePaystackTransaction,
 } from "../src/services/paystack.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_payment_test`;
+const testUri = testDatabaseUri("profitlink_payment_test");
 const password = "PaystackTest123!";
 
 let appServer;
@@ -56,6 +48,7 @@ const originals = {
   webhookSecret: process.env.PAYSTACK_WEBHOOK_SECRET,
   baseUrl: process.env.PAYSTACK_API_BASE_URL,
   currency: process.env.PAYSTACK_CURRENCY,
+  purchaseCurrency: process.env.PURCHASE_CURRENCY,
 };
 
 const request = async (urlPath, { method = "GET", token, body } = {}) => {
@@ -88,6 +81,7 @@ before(async () => {
   process.env.PAYSTACK_SECRET_KEY = "test-paystack-secret";
   process.env.PAYSTACK_WEBHOOK_SECRET = "test-paystack-webhook-secret";
   process.env.PAYSTACK_CURRENCY = "NGN";
+  process.env.PURCHASE_CURRENCY = "NGN";
 
   gatewayServer = http.createServer((req, res) => {
     let raw = "";
@@ -169,6 +163,7 @@ before(async () => {
   await mongoose.connect(testUri);
   await Transaction.deleteMany({});
   await VendorEarning.collection.deleteMany({});
+  await RefundRecord.collection.deleteMany({});
   await WebhookEvent.deleteMany({});
   await Download.deleteMany({});
   await Purchase.deleteMany({});
@@ -279,6 +274,7 @@ after(async () => {
   await mongoose.connect(testUri).catch(() => {});
   await Transaction.deleteMany({});
   await VendorEarning.collection.deleteMany({});
+  await RefundRecord.collection.deleteMany({});
   await WebhookEvent.deleteMany({});
   await Download.deleteMany({});
   await Purchase.deleteMany({});
@@ -302,6 +298,11 @@ after(async () => {
   else delete process.env.PAYSTACK_API_BASE_URL;
   if (originals.currency) process.env.PAYSTACK_CURRENCY = originals.currency;
   else delete process.env.PAYSTACK_CURRENCY;
+  if (originals.purchaseCurrency) {
+    process.env.PURCHASE_CURRENCY = originals.purchaseCurrency;
+  } else {
+    delete process.env.PURCHASE_CURRENCY;
+  }
 });
 
 test("payment initialization requires authentication", async () => {
@@ -337,6 +338,26 @@ test("customer initializes payment for own pending purchase", async () => {
   fixtures.transaction = await Transaction.findOne({
     customer: fixtures.customer._id,
   });
+  assert.equal(fixtures.transaction.amount, 249900);
+  assert.equal(fixtures.transaction.currency, "NGN");
+});
+
+test("payment initialization rejects mismatched configured currencies", async () => {
+  process.env.PURCHASE_CURRENCY = "USD";
+  try {
+    const response = await request("/api/payments", {
+      method: "POST",
+      token: tokenFor(fixtures.customer2),
+      body: { purchaseId: String(fixtures.otherPurchase._id) },
+    });
+    assert.equal(response.status, 503);
+    assert.equal(
+      await Transaction.countDocuments({ purchase: fixtures.otherPurchase._id }),
+      0
+    );
+  } finally {
+    process.env.PURCHASE_CURRENCY = "NGN";
+  }
 });
 
 test("customer cannot initialize another customer's purchase", async () => {
@@ -391,6 +412,41 @@ test("customer cannot verify another customer's transaction", async () => {
   assert.equal(response.status, 404);
 });
 
+test("concurrent purchase revocation prevents an orphan vendor earning", async () => {
+  await Purchase.updateOne(
+    { _id: fixtures.otherPurchase._id },
+    { $set: { status: "pending", refundStatus: "none" } }
+  );
+  const initialized = await request("/api/payments", {
+    method: "POST",
+    token: tokenFor(fixtures.customer2),
+    body: { purchaseId: String(fixtures.otherPurchase._id) },
+  });
+  assert.equal(initialized.status, 201);
+  const transaction = await Transaction.findOne({
+    purchase: fixtures.otherPurchase._id,
+  });
+
+  const [verification, revocation] = await Promise.all([
+    request(`/api/payments/verify/${transaction.providerReference}`, {
+      token: tokenFor(fixtures.customer2),
+    }),
+    request(`/api/purchases/${fixtures.otherPurchase._id}/status`, {
+      method: "PATCH",
+      token: tokenFor(fixtures.admin),
+      body: { status: "revoked" },
+    }),
+  ]);
+  assert.ok([200, 409].includes(verification.status));
+  assert.ok([200, 409].includes(revocation.status));
+  const earningCount = await VendorEarning.countDocuments({
+    transaction: transaction._id,
+    kind: "sale_gross",
+  });
+  const purchase = await Purchase.findById(fixtures.otherPurchase._id);
+  if (purchase.status === "revoked") assert.equal(earningCount, 0);
+});
+
 test("successful Paystack verification marks transaction and purchase successful", async () => {
   const response = await request(
     `/api/payments/verify/${fixtures.transaction.providerReference}`,
@@ -409,6 +465,95 @@ test("successful Paystack verification marks transaction and purchase successful
   });
   assert.equal(earning.amountKobo, transaction.amount);
   assert.equal(String(earning.vendor), String(fixtures.vendor._id));
+});
+
+test("vendor earning creation can be retried after a temporary ledger failure", async () => {
+  await Purchase.updateOne(
+    { _id: fixtures.purchase._id },
+    { $set: { status: "pending", verifiedAt: null, paymentReference: null } }
+  );
+  await VendorEarning.deleteMany({
+    transaction: fixtures.transaction._id,
+    kind: "sale_gross",
+  });
+
+  const originalCreate = VendorEarning.create;
+  let failOnce = true;
+  VendorEarning.create = async function (...args) {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("Simulated transient ledger write failure.");
+    }
+    return originalCreate.apply(this, args);
+  };
+
+  try {
+    const first = await request(
+      `/api/payments/verify/${fixtures.transaction.providerReference}`,
+      { token: tokenFor(fixtures.customer) }
+    );
+    assert.equal(first.status, 500);
+    assert.equal(
+      await VendorEarning.countDocuments({
+        transaction: fixtures.transaction._id,
+        kind: "sale_gross",
+      }),
+      0
+    );
+
+    const retry = await request(
+      `/api/payments/verify/${fixtures.transaction.providerReference}`,
+      { token: tokenFor(fixtures.customer) }
+    );
+    assert.equal(retry.status, 200);
+    const earning = await VendorEarning.findOne({
+      transaction: fixtures.transaction._id,
+      kind: "sale_gross",
+    });
+    assert.equal(earning.amountKobo, 249900);
+    assert.equal(earning.currency, "NGN");
+  } finally {
+    VendorEarning.create = originalCreate;
+  }
+});
+
+test("fractional-kobo purchase mismatch cannot verify payment or create earnings", async () => {
+  const initialized = await request("/api/payments", {
+    method: "POST",
+    token: tokenFor(fixtures.customer2),
+    body: { purchaseId: String(fixtures.otherPurchase._id) },
+  });
+  assert.equal(initialized.status, 201);
+  const transaction = await Transaction.findOne({
+    purchase: fixtures.otherPurchase._id,
+  });
+  await Purchase.updateOne(
+    { _id: fixtures.otherPurchase._id },
+    { $set: { amount: 2499.001 } }
+  );
+
+  try {
+    const verify = await request(
+      `/api/payments/verify/${transaction.providerReference}`,
+      { token: tokenFor(fixtures.customer2) }
+    );
+    assert.equal(verify.status, 409);
+    assert.equal(
+      await VendorEarning.countDocuments({
+        transaction: transaction._id,
+        kind: "sale_gross",
+      }),
+      0
+    );
+    assert.equal((await Transaction.findById(transaction._id)).status, "pending");
+    assert.equal((await Purchase.findById(fixtures.otherPurchase._id)).status, "pending");
+  } finally {
+    await Purchase.updateOne(
+      { _id: fixtures.otherPurchase._id },
+      { $set: { amount: 2499 } }
+    );
+    await Transaction.deleteOne({ _id: transaction._id });
+  }
 });
 
 test("failed Paystack verification does not verify purchase", async () => {
@@ -632,6 +777,8 @@ test("refund webhook revokes purchase download", async () => {
         reference: fixtures.transaction.providerReference,
         id,
         amount,
+        currency: "NGN",
+        created_at: new Date(Date.now() - 1000).toISOString(),
       },
     });
     return fetch(`${appUrl}/api/webhooks/paystack`, {
@@ -667,6 +814,10 @@ test("refund webhook revokes purchase download", async () => {
   assert.equal(transaction.refundedAmount, fixtures.transaction.amount);
   assert.equal(transaction.refundStatus, "full");
   assert.equal(purchase.status, "refunded");
+  assert.equal(
+    await RefundRecord.countDocuments({ purchase: fixtures.purchase._id }),
+    2
+  );
   assert.equal(
     await WebhookEvent.countDocuments({
       eventId: `refund.processed:${fixtures.transaction.providerReference}:9000`,
@@ -865,4 +1016,22 @@ test("missing callback URL is omitted from Paystack initialization payload", asy
     callbackUrl: null,
   });
   assert.ok(result.authorizationUrl);
+});
+
+test("Paystack API override rejects an untrusted host before sending credentials", async () => {
+  const previousBaseUrl = process.env.PAYSTACK_API_BASE_URL;
+  process.env.PAYSTACK_API_BASE_URL = "https://untrusted.example";
+  try {
+    await assert.rejects(
+      initializePaystackTransaction({
+        email: "customer@example.test",
+        amount: 1000,
+        currency: "NGN",
+        reference: "PAYSTACK-HOST-TEST",
+      }),
+      /Paystack API base URL is not permitted/
+    );
+  } finally {
+    process.env.PAYSTACK_API_BASE_URL = previousBaseUrl || gatewayUrl;
+  }
 });

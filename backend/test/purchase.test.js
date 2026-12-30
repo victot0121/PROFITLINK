@@ -1,17 +1,12 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
 import path from "node:path";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
@@ -19,13 +14,11 @@ import Vendor from "../src/models/vendor.model.js";
 import Product from "../src/models/product.model.js";
 import Category from "../src/models/category.model.js";
 import Purchase from "../src/models/purchase.model.js";
+import AdminAuditLog from "../src/models/adminAuditLog.model.js";
 import Download from "../src/models/download.model.js";
 import { saveLocalObject } from "../src/services/storage.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_purchase_test`;
+const testUri = testDatabaseUri("profitlink_purchase_test");
 const password = "PurchaseTest123!";
 let server;
 let baseUrl;
@@ -65,13 +58,14 @@ before(async () => {
   await mongoose.connect(testUri);
 
   await Purchase.deleteMany({});
+  await AdminAuditLog.deleteMany({ targetResourceType: "purchase" });
   await Download.deleteMany({});
   await Product.deleteMany({});
   await Vendor.deleteMany({});
   await Category.deleteMany({});
   await User.deleteMany({
     email: {
-      $regex: /^purchase-(admin|customer|customer2|vendor|vendor2)(@|-)/,
+      $regex: /^purchase-(admin|customer|customer2|affiliate|vendor|vendor2)(@|-)/,
     },
   });
 
@@ -99,6 +93,14 @@ before(async () => {
     email: "purchase-customer2@example.com",
     password,
     role: "customer",
+    status: "active",
+  });
+  const affiliateUser = await User.create({
+    firstName: "Purchase",
+    lastName: "Affiliate",
+    email: "purchase-affiliate@example.com",
+    password,
+    role: "main_affiliate",
     status: "active",
   });
   const vendorUser = await User.create({
@@ -182,6 +184,7 @@ before(async () => {
     admin,
     customer,
     customer2,
+    affiliateUser,
     vendorUser,
     vendorUser2,
     vendor,
@@ -190,6 +193,16 @@ before(async () => {
     approvedProduct,
     unapprovedProduct,
   };
+  fixtures.affiliatePurchase = await Purchase.create({
+    customer: affiliateUser._id,
+    product: approvedProduct._id,
+    vendor: vendor._id,
+    amount: approvedProduct.price,
+    currency: "NGN",
+    status: "verified",
+    verifiedAt: new Date(),
+    downloadLimit: 3,
+  });
 
   server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -204,13 +217,14 @@ after(async () => {
 
   await mongoose.connect(testUri).catch(() => {});
   await Purchase.deleteMany({});
+  await AdminAuditLog.deleteMany({ targetResourceType: "purchase" });
   await Download.deleteMany({});
   await Product.deleteMany({});
   await Vendor.deleteMany({});
   await Category.deleteMany({});
   await User.deleteMany({
     email: {
-      $regex: /^purchase-(admin|customer|customer2|vendor|vendor2)(@|-)/,
+      $regex: /^purchase-(admin|customer|customer2|affiliate|vendor|vendor2)(@|-)/,
     },
   });
   await mongoose.disconnect();
@@ -241,6 +255,26 @@ after(async () => {
     process.env.NODE_ENV = originalNodeEnv;
   } else {
     delete process.env.NODE_ENV;
+  }
+});
+
+test("suspended vendor cannot create a new sale", async () => {
+  await Vendor.updateOne(
+    { _id: fixtures.vendor._id },
+    { $set: { status: "suspended" } }
+  );
+  try {
+    const response = await request("/api/purchases", {
+      method: "POST",
+      token: tokenFor(fixtures.customer2),
+      body: { productId: String(fixtures.approvedProduct._id) },
+    });
+    assert.equal(response.status, 409);
+  } finally {
+    await Vendor.updateOne(
+      { _id: fixtures.vendor._id },
+      { $set: { status: "approved" } }
+    );
   }
 });
 
@@ -315,61 +349,35 @@ test("duplicate active purchase is rejected", async () => {
   assert.equal(response.status, 409);
 });
 
-test("customer cannot verify own purchase", async () => {
-  const response = await request(`/api/purchases/${fixtures.purchase._id}/verify`, {
-    method: "PATCH",
-    token: tokenFor(fixtures.customer),
-  });
-  assert.equal(response.status, 403);
+test("test-only purchase verification route is absent for every role", async () => {
+  const purchaseBefore = await Purchase.findById(fixtures.purchase._id);
+  const path = `/api/purchases/${fixtures.purchase._id}/verify`;
+  const responses = await Promise.all([
+    request(path, { method: "PATCH" }),
+    request(path, { method: "PATCH", token: tokenFor(fixtures.customer) }),
+    request(path, { method: "PATCH", token: tokenFor(fixtures.vendorUser) }),
+    request(path, { method: "PATCH", token: tokenFor(fixtures.admin) }),
+  ]);
+
+  assert.deepEqual(responses.map(({ status }) => status), [404, 404, 404, 404]);
+  const purchaseAfter = await Purchase.findById(fixtures.purchase._id);
+  assert.equal(purchaseAfter.status, purchaseBefore.status);
+  assert.equal(purchaseAfter.verifiedAt?.getTime(), purchaseBefore.verifiedAt?.getTime());
 });
 
-test("vendor cannot verify purchase", async () => {
-  const response = await request(`/api/purchases/${fixtures.purchase._id}/verify`, {
-    method: "PATCH",
-    token: tokenFor(fixtures.vendorUser),
-  });
-  assert.equal(response.status, 403);
-});
-
-test("admin verifies pending purchase in test environment", async () => {
-  const response = await request(`/api/purchases/${fixtures.purchase._id}/verify`, {
-    method: "PATCH",
-    token: tokenFor(fixtures.admin),
-  });
-  assert.equal(response.status, 200);
-
-  const saved = await Purchase.findById(fixtures.purchase._id);
-  assert.equal(saved.status, "verified");
-  assert.ok(saved.verifiedAt);
-});
-
-test("repeated verification does not duplicate effects", async () => {
-  const response = await request(`/api/purchases/${fixtures.purchase._id}/verify`, {
-    method: "PATCH",
-    token: tokenFor(fixtures.admin),
-  });
-  assert.equal(response.status, 409);
-});
-
-test("production disables test-only purchase verification", async () => {
+test("test-only purchase verification route stays absent in production", async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = "production";
-  const pending = await Purchase.create({
-    customer: fixtures.customer2._id,
-    product: fixtures.approvedProduct._id,
-    vendor: fixtures.vendor._id,
-    amount: 2499,
-    currency: "NGN",
-    status: "pending",
-    downloadLimit: 5,
-  });
-
-  const response = await request(`/api/purchases/${pending._id}/verify`, {
-    method: "PATCH",
-    token: tokenFor(fixtures.admin),
-  });
-  assert.equal(response.status, 403);
-  process.env.NODE_ENV = "test";
-  await pending.deleteOne();
+  try {
+    const response = await request(`/api/purchases/${fixtures.purchase._id}/verify`, {
+      method: "PATCH",
+      token: tokenFor(fixtures.admin),
+    });
+    assert.equal(response.status, 404);
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  }
 });
 
 test("customer cannot verify using status or amount fields", async () => {
@@ -396,6 +404,26 @@ test("customer purchase history contains only own purchases", async () => {
     ),
     true
   );
+});
+
+test("affiliate account retains its purchase history and download access", async () => {
+  const history = await request("/api/purchases/my", {
+    token: tokenFor(fixtures.affiliateUser),
+  });
+  assert.equal(history.status, 200);
+  assert.equal(
+    history.body.data.purchases.some(
+      (purchase) => String(purchase.id) === String(fixtures.affiliatePurchase._id)
+    ),
+    true
+  );
+
+  const download = await fetch(
+    `${baseUrl}/api/purchases/${fixtures.affiliatePurchase._id}/download`,
+    { headers: { authorization: `Bearer ${tokenFor(fixtures.affiliateUser)}` } }
+  );
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-type")?.includes("pdf"), true);
 });
 
 test("another customer cannot access purchase history item", async () => {
@@ -466,13 +494,17 @@ test("admin can access purchase download history", async () => {
   assert.equal(response.status, 200);
 });
 
-test("refunded purchase cannot download", async () => {
+test("status-only admin update cannot confirm a refund", async () => {
   const refund = await request(`/api/purchases/${fixtures.purchase._id}/status`, {
     method: "PATCH",
     token: tokenFor(fixtures.admin),
     body: { status: "refunded" },
   });
-  assert.equal(refund.status, 200);
+  assert.equal(refund.status, 400);
+  await Purchase.updateOne(
+    { _id: fixtures.purchase._id },
+    { $set: { status: "refunded", refundStatus: "full" } }
+  );
 
   const response = await request(
     `/api/purchases/${fixtures.purchase._id}/download`,
@@ -499,6 +531,13 @@ test("revoked purchase cannot download", async () => {
     body: { status: "revoked" },
   });
   assert.equal(revoke.status, 200);
+  assert.equal(
+    await AdminAuditLog.countDocuments({
+      action: "purchase.revoked",
+      targetResourceId: purchase._id,
+    }),
+    1
+  );
 
   const response = await request(
     `/api/purchases/${purchase._id}/download`,

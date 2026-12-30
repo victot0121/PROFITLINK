@@ -4,7 +4,8 @@
 
 1. A customer creates a purchase for an approved product.
 2. The backend reads the product price from MongoDB and creates a `pending` purchase.
-3. In development/testing, an active admin can verify the purchase.
+3. Paystack verification marks a purchase as verified after the provider confirms
+   a successful payment with the expected amount, reference and currency.
 4. A verified purchase can download the product digital file until the configured limit.
 5. Refunded or revoked purchases cannot download.
 
@@ -24,21 +25,10 @@ Content-Type: application/json
 
 The request cannot set amount, currency, status or customer.
 
-## Test-only verification
-
-```http
-PATCH /api/purchases/:id/verify
-Authorization: Bearer <admin-jwt>
-```
-
-This endpoint:
-
-- Requires `NODE_ENV !== "production"`.
-- Requires the admin role.
-- Only verifies purchases whose status is `pending`.
-- Sets `verifiedAt`.
-
-It must not be used as a payment webhook or real payment confirmation.
+There is no test-only purchase verification endpoint. Test fixtures that need
+verified purchases must set up records directly in an isolated test database.
+The backend entrypoint refuses to start with `NODE_ENV=test`; automated tests
+should import the application and never start the production server entrypoint.
 
 ## Purchase history
 
@@ -98,13 +88,19 @@ Valid status values are `refunded` and `revoked`.
 ```env
 PURCHASE_DOWNLOAD_LIMIT=5
 PURCHASE_CURRENCY=NGN
+PAYSTACK_CURRENCY=NGN
 STORAGE_PROVIDER=local
 ```
 
-The default download limit is 5.
+The default download limit is 5. Purchase and Paystack currencies must both
+remain NGN while the vendor earnings ledger supports NGN only.
 
 ## Payment integration
 
-Real payment gateways and webhooks are not implemented.
-Future verification must authenticate and verify the payment provider before
-changing a purchase to `verified`.
+The payment API initializes and verifies Paystack transactions. Successful
+payment processing checks the provider reference, integer-kobo amount and
+currency against both the transaction and purchase before marking the purchase
+verified or recording vendor earnings. The current vendor earnings ledger
+supports NGN only; `PURCHASE_CURRENCY` and `PAYSTACK_CURRENCY` must therefore
+both resolve to NGN. Product prices must be exactly representable in integer
+kobo; values with fractional-kobo precision are rejected rather than rounded.

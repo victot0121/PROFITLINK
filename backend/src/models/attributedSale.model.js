@@ -57,7 +57,7 @@ const attributedSaleSchema = new mongoose.Schema(
       default: "successful",
       index: true,
     },
-    verifiedAt: { type: Date, required: true },
+    verifiedAt: { type: Date, required: true, immutable: true },
     reversedAt: { type: Date, default: null },
   },
   { timestamps: true }

@@ -35,7 +35,7 @@ const transactionUnsupported = (error) =>
     error?.message || ""
   );
 
-const safeAuditReason = (reason) => {
+export const safeAuditReason = (reason) => {
   const value = String(reason || "").trim();
   if (
     /\b(password|token|secret|account\s*(?:number|no\.?)|bank\s*(?:account|details))\b/i.test(value) ||
@@ -48,6 +48,41 @@ const safeAuditReason = (reason) => {
     );
   }
   return value;
+};
+
+export const writeAdminAuditLogInTransaction = async ({
+  session,
+  adminUserId = null,
+  actorUserId = null,
+  targetUserId = null,
+  targetAffiliateId = null,
+  targetVendorId = null,
+  targetResourceType = null,
+  targetResourceId = null,
+  action,
+  previousValue,
+  newValue,
+  reason = "",
+}) => {
+  const [entry] = await AdminAuditLog.create(
+    [
+      {
+        adminUser: adminUserId,
+        actorUser: actorUserId,
+        targetUser: targetUserId,
+        targetAffiliate: targetAffiliateId,
+        targetVendor: targetVendorId,
+        targetResourceType,
+        targetResourceId,
+        action,
+        previousValue,
+        newValue,
+        reason: safeAuditReason(reason),
+      },
+    ],
+    { session }
+  );
+  return entry;
 };
 
 export const withAuditedTransaction = async ({
@@ -66,22 +101,20 @@ export const withAuditedTransaction = async ({
       if (!change) {
         throw new Error("Audited admin action did not provide an audit record.");
       }
-      await AdminAuditLog.create(
-        [
-          {
-            adminUser: adminUserId,
-            actorUser: change.actorUser || actorUserId,
-            targetUser: change.targetUser,
-            targetAffiliate: change.targetAffiliate || null,
-            targetVendor: change.targetVendor || null,
-            action,
-            previousValue: change.previousValue,
-            newValue: change.newValue,
-            reason: auditReason,
-          },
-        ],
-        { session }
-      );
+      await writeAdminAuditLogInTransaction({
+        session,
+        adminUserId,
+        actorUserId: change.actorUser || actorUserId,
+        targetUserId: change.targetUser || null,
+        targetAffiliateId: change.targetAffiliate || null,
+        targetVendorId: change.targetVendor || null,
+        targetResourceType: change.targetResourceType || null,
+        targetResourceId: change.targetResourceId || null,
+        action,
+        previousValue: change.previousValue,
+        newValue: change.newValue,
+        reason: auditReason,
+      });
       response = change.response;
     });
     return response;

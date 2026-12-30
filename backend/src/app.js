@@ -1,9 +1,12 @@
+import "./config/load-env.js";
 import express from "express"
 import cors from "cors"
 import helmet from "helmet"
 import morgan from "morgan"
 import cookieParser from "cookie-parser"
 import { rateLimit } from "express-rate-limit"
+import { MongoRateLimitStore } from "./services/mongo-rate-limit.store.js"
+import { hashedClientAddressKey } from "./services/rate-limit-key.js"
 
 import healthRoutes from "./routes/health.routes.js"
 
@@ -24,6 +27,13 @@ import commissionRoutes from "./routes/commission.routes.js";
 import withdrawalRoutes from "./routes/withdrawal.routes.js";
 
 const app = express()
+const trustProxyHops = process.env.TRUST_PROXY_HOPS?.trim();
+if (trustProxyHops !== undefined && trustProxyHops !== "") {
+  if (!/^\d+$/.test(trustProxyHops)) {
+    throw new Error("TRUST_PROXY_HOPS must be a non-negative integer.");
+  }
+  app.set("trust proxy", Number(trustProxyHops));
+}
 
 // Security headers ---  this middleware helps to secure the app by setting various HTTP headers
 app.use(helmet());
@@ -64,7 +74,10 @@ const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 100,
   standardHeaders: "draft-8",
-  legacyHeaders: false
+  legacyHeaders: false,
+  keyGenerator: hashedClientAddressKey,
+  validate: { keyGeneratorIpFallback: false },
+  store: new MongoRateLimitStore("api"),
 });
 
 app.use("/api", apiLimiter);

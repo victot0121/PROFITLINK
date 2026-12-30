@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import Affiliate from "../src/models/affiliate.model.js";
@@ -18,12 +11,11 @@ import CommissionLedger from "../src/models/commissionLedger.model.js";
 import User from "../src/models/user.model.js";
 import Withdrawal from "../src/models/withdrawal.model.js";
 import WithdrawalAccount from "../src/models/withdrawalAccount.model.js";
+import AdminAuditLog from "../src/models/adminAuditLog.model.js";
 import { decryptBeneficiaryAccountNumber } from "../src/services/withdrawal.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
 assert(process.env.JWT_SECRET, "JWT_SECRET is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_withdrawal_test`;
+const testUri = testDatabaseUri("profitlink_withdrawal_test");
 const password = "WithdrawalTest123!";
 const priorWithdrawalsEnabled = process.env.WITHDRAWALS_ENABLED;
 const priorEncryptionKey = process.env.BANK_DETAILS_ENCRYPTION_KEY;
@@ -56,9 +48,19 @@ const request = async (urlPath, { method = "GET", token, body } = {}) => {
 const tokenFor = (user) =>
   jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "1h" });
 
+const payoutConfirmation = (payoutReference, amountKobo) => ({
+  payoutReference,
+  amountKobo,
+  currency: "NGN",
+  paymentDate: new Date(Date.now() - 1000).toISOString(),
+  evidenceReference: `DOC-${payoutReference}`,
+  reason: "Confirmed against the bank record.",
+});
+
 const clearFinancials = async () => {
   await Withdrawal.deleteMany({});
   await CommissionLedger.deleteMany({});
+  await AdminAuditLog.deleteMany({ targetResourceType: "withdrawal" });
 };
 
 const addCommission = async ({
@@ -375,17 +377,35 @@ test("payout transitions are admin-only and paid withdrawals cannot be paid twic
     body: {},
   });
   assert.equal(processing.status, 200);
+  const missingEvidence = await request(`/api/admin/withdrawals/${id}/paid`, {
+    method: "PATCH",
+    token: tokenFor(fixtures.admin),
+    body: {
+      payoutReference: "MANUAL-PAYOUT-MISSING-EVIDENCE",
+      amountKobo: 400,
+      currency: "NGN",
+      paymentDate: new Date(Date.now() - 1000).toISOString(),
+      reason: "Confirmed from the external record.",
+    },
+  });
+  assert.equal(missingEvidence.status, 400);
   const paid = await request(`/api/admin/withdrawals/${id}/paid`, {
     method: "PATCH",
     token: tokenFor(fixtures.admin),
-    body: { payoutReference: "MANUAL-PAYOUT-001" },
+    body: payoutConfirmation("MANUAL-PAYOUT-001", 400),
   });
   assert.equal(paid.status, 200);
+  const audit = await AdminAuditLog.findOne({
+    action: "withdrawal.status_changed",
+    targetResourceId: id,
+    "newValue.status": "paid",
+  });
+  assert.equal(audit.newValue.evidenceReference, "DOC-MANUAL-PAYOUT-001");
 
   const duplicate = await request(`/api/admin/withdrawals/${id}/paid`, {
     method: "PATCH",
     token: tokenFor(fixtures.admin),
-    body: { payoutReference: "MANUAL-PAYOUT-001" },
+    body: payoutConfirmation("MANUAL-PAYOUT-001", 400),
   });
   assert.equal(duplicate.status, 409);
 
@@ -419,7 +439,7 @@ test("payout transitions are admin-only and paid withdrawals cannot be paid twic
     {
       method: "PATCH",
       token: tokenFor(fixtures.admin),
-      body: { payoutReference: "MANUAL-PAYOUT-001" },
+      body: payoutConfirmation("MANUAL-PAYOUT-001", 100),
     }
   );
   assert.equal(repeatedReference.status, 409);

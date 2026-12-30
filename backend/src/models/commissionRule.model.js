@@ -41,6 +41,13 @@ const commissionRuleSchema = new mongoose.Schema(
       required: true,
       default: Date.now,
     },
+    effectiveUntil: {
+      type: Date,
+      default: null,
+    },
+    enabledForPeriod: {
+      type: Boolean,
+    },
     isActive: {
       type: Boolean,
       default: false,
@@ -100,6 +107,11 @@ commissionRuleSchema.pre("save", function () {
   if (this.isActive && this.basis === "unconfirmed") {
     throw new mongoose.Error.ValidationError(
       "Commission basis must be confirmed before activating a rule."
+    );
+  }
+  if (this.effectiveUntil && this.effectiveUntil <= this.effectiveAt) {
+    throw new mongoose.Error.ValidationError(
+      "Commission rule end date must follow its effective date."
     );
   }
 });

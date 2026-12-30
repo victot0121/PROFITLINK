@@ -15,7 +15,6 @@ const adminAuditLogSchema = new mongoose.Schema(
     targetUser: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true,
       immutable: true,
     },
     targetAffiliate: {
@@ -27,6 +26,25 @@ const adminAuditLogSchema = new mongoose.Schema(
     targetVendor: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Vendor",
+      default: null,
+      immutable: true,
+    },
+    targetResourceType: {
+      type: String,
+      enum: [
+        "purchase",
+        "product",
+        "commission_rule",
+        "withdrawal",
+        "vendor_settlement",
+        "recovery_exposure",
+        "refund",
+      ],
+      default: null,
+      immutable: true,
+    },
+    targetResourceId: {
+      type: mongoose.Schema.Types.ObjectId,
       default: null,
       immutable: true,
     },
@@ -42,6 +60,15 @@ const adminAuditLogSchema = new mongoose.Schema(
         "auth.password_reset",
         "auth.password_changed",
         "auth.sessions_revoked",
+        "purchase.refund_confirmed",
+        "purchase.revoked",
+        "product.reviewed",
+        "commission_rule.created",
+        "commission_rule.version_created",
+        "withdrawal.status_changed",
+        "vendor_settlement.status_changed",
+        "recovery.approved",
+        "recovery.recorded",
       ],
       required: true,
       immutable: true,
@@ -70,6 +97,12 @@ const adminAuditLogSchema = new mongoose.Schema(
 adminAuditLogSchema.pre("validate", function () {
   if (!this.adminUser && !this.actorUser) {
     this.invalidate("actorUser", "An administrator or user actor is required.");
+  }
+  if (!this.targetUser && !(this.targetResourceType && this.targetResourceId)) {
+    this.invalidate(
+      "targetResourceId",
+      "A target user or target resource is required."
+    );
   }
 });
 

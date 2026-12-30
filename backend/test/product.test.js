@@ -1,32 +1,26 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
 import path from "node:path";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
 import Vendor from "../src/models/vendor.model.js";
 import Product from "../src/models/product.model.js";
 import Category from "../src/models/category.model.js";
+import AdminAuditLog from "../src/models/adminAuditLog.model.js";
+import Purchase from "../src/models/purchase.model.js";
 import {
   getStorageProvider,
   createUploadUrl,
 } from "../src/services/storage.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_automated_test`;
+const testUri = testDatabaseUri("profitlink_automated_test");
 const password = "AutomatedTest123!";
 let server;
 let baseUrl;
@@ -80,6 +74,7 @@ before(async () => {
   await mongoose.connect(testUri);
 
   await Product.deleteMany({});
+  await AdminAuditLog.deleteMany({});
   await Vendor.deleteMany({});
   await Category.deleteMany({});
   await User.deleteMany({
@@ -251,6 +246,7 @@ after(async () => {
   }
   await mongoose.connect(testUri).catch(() => {});
   await Product.deleteMany({});
+  await AdminAuditLog.deleteMany({});
   await Vendor.deleteMany({});
   await Category.deleteMany({});
   await User.deleteMany({
@@ -549,6 +545,12 @@ test("administrator approves product and it becomes public", async () => {
     }
   );
   assert.equal(review.status, 200);
+  const audit = await AdminAuditLog.findOne({
+    action: "product.reviewed",
+    targetResourceId: fixtures.pendingProduct._id,
+  });
+  assert.equal(audit.newValue.status, "approved");
+  assert.equal(audit.previousValue.status, "pending");
 
   const publicProduct = await request(
     `/api/products/${fixtures.pendingProduct._id}`
@@ -917,4 +919,62 @@ test("product deletion is owner restricted", async () => {
     }
   );
   assert.equal(deleted.status, 200);
+});
+
+test("approved product file replacement requires resubmission", async () => {
+  const product = fixtures.localUploadProduct;
+  await Product.updateOne(
+    { _id: product._id },
+    { $set: { status: "approved" } }
+  );
+
+  const response = await multipartRequest("/api/products/uploads/local", {
+    token: tokenFor(fixtures.ownerUser),
+    fields: {
+      purpose: "digitalFile",
+      productId: String(product._id),
+    },
+    file: {
+      name: "replacement.pdf",
+      mimeType: "application/pdf",
+      bytes: Buffer.from("%PDF-1.4\nreplacement"),
+    },
+  });
+  assert.equal(response.status, 409);
+});
+
+test("deleting a product with a historical purchase archives it", async () => {
+  const product = await Product.create({
+    title: "Historical Purchase Product",
+    slug: "historical-purchase-product",
+    description: "A sufficiently detailed historical purchase product.",
+    price: 25,
+    category: fixtures.category.name,
+    categoryRef: fixtures.category._id,
+    vendor: fixtures.ownerVendor._id,
+    productType: "ebook",
+    status: "approved",
+  });
+  const purchase = await Purchase.create({
+    customer: fixtures.customer._id,
+    product: product._id,
+    vendor: fixtures.ownerVendor._id,
+    amount: 25,
+    currency: "NGN",
+    status: "pending",
+    downloadLimit: 5,
+  });
+
+  const response = await request(
+    `/api/products/${product._id}`,
+    {
+      method: "DELETE",
+      token: tokenFor(fixtures.ownerUser),
+    }
+  );
+  assert.equal(response.status, 200);
+
+  const saved = await Product.findById(product._id);
+  assert.equal(saved?.status, "archived");
+  await purchase.deleteOne();
 });

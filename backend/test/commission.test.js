@@ -1,15 +1,8 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import dotenv from "dotenv";
-import dns from "node:dns";
 import mongoose from "mongoose";
+import { testDatabaseUri } from "./helpers/test-database.js";
 import jwt from "jsonwebtoken";
-import { fileURLToPath } from "node:url";
-
-dotenv.config({
-  path: fileURLToPath(new URL("../src/.env", import.meta.url)),
-});
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
 import app from "../src/app.js";
 import User from "../src/models/user.model.js";
@@ -22,14 +15,14 @@ import Transaction from "../src/models/transaction.model.js";
 import AttributedSale from "../src/models/attributedSale.model.js";
 import CommissionRule from "../src/models/commissionRule.model.js";
 import CommissionLedger from "../src/models/commissionLedger.model.js";
+import AdminAuditLog from "../src/models/adminAuditLog.model.js";
+import { createOrFindAttributedSale } from "../src/services/attributed-sale.service.js";
 import {
   calculateAttributedSaleCommissions,
   calculateCommissionMinorUnits,
 } from "../src/services/commission.service.js";
 
-const baseUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
-assert(baseUri, "TEST_MONGODB_URI or MONGODB_URI is required");
-const testUri = `${baseUri.replace(/\/$/, "")}/profitlink_commission_test`;
+const testUri = testDatabaseUri("profitlink_commission_test");
 const password = "CommissionTest123!";
 
 let server;
@@ -300,7 +293,69 @@ test("admin can create explicit test-only commission rule", async () => {
   });
   fixtures.mainRule = await CommissionRule.findOne({
     saleAffiliateRole: "main_affiliate",
+    beneficiaryRole: "main_affiliate",
+    beneficiaryAffiliate: fixtures.main._id,
   });
+  const audit = await AdminAuditLog.findOne({
+    targetResourceId: fixtures.mainRule._id,
+    action: "commission_rule.created",
+  });
+  assert.deepEqual(audit.previousValue, { exists: false });
+});
+
+test("commission rules created after verification are not applied retroactively", async () => {
+  const product = await Product.create({
+    title: "Historical Commission Product",
+    slug: "historical-commission-product",
+    description: "A sufficiently detailed historical commission test product.",
+    price: 10000,
+    category: fixtures.category.name,
+    categoryRef: fixtures.category._id,
+    vendor: fixtures.vendor._id,
+    productType: "ebook",
+    status: "approved",
+  });
+  const purchase = await Purchase.create({
+    customer: fixtures.customer._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "verified",
+    downloadLimit: 5,
+  });
+  const transaction = await Transaction.create({
+    customer: fixtures.customer._id,
+    purchase: purchase._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    provider: "paystack",
+    providerReference: "PFL-COMMISSION-HISTORICAL",
+    amount: 1000000,
+    currency: "NGN",
+    status: "success",
+  });
+  const sale = await AttributedSale.create({
+    purchase: purchase._id,
+    transaction: transaction._id,
+    affiliate: fixtures.main._id,
+    customer: fixtures.customer._id,
+    directRole: "main_affiliate",
+    mainAffiliate: fixtures.main._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "successful",
+    verifiedAt: new Date(fixtures.mainRule.effectiveAt.getTime() - 1000),
+  });
+  const result = await calculateAttributedSaleCommissions({
+    attributedSaleId: sale._id,
+  });
+  assert.equal(result.created, 0);
+  assert.equal(result.reason, "Required active commission rules are missing.");
+  assert.equal(
+    await CommissionLedger.countDocuments({ attributedSale: sale._id }),
+    0
+  );
 });
 
 test("suspended affiliate profiles are excluded from newly generated commissions", async () => {
@@ -396,6 +451,80 @@ test("test-only rule produces one idempotent ledger entry", async () => {
   });
   assert.equal(second.created, 0);
   assert.equal(await CommissionLedger.countDocuments({ attributedSale: sale._id }), first.created);
+});
+
+test("reprocessing an attributed sale repairs an incomplete commission ledger", async () => {
+  const verifiedAt = new Date();
+  const product = await Product.create({
+    title: "Commission Retry Product",
+    slug: "commission-retry-product",
+    description: "A sufficiently detailed product for commission retry testing.",
+    price: 10000,
+    category: fixtures.category.name,
+    categoryRef: fixtures.category._id,
+    vendor: fixtures.vendor._id,
+    productType: "ebook",
+    status: "approved",
+  });
+  const purchase = await Purchase.create({
+    customer: fixtures.customer._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "verified",
+    verifiedAt,
+    attribution: {
+      affiliate: fixtures.main._id,
+      sponsorRoleSnapshot: "main_affiliate",
+      mainAffiliate: fixtures.main._id,
+    },
+    downloadLimit: 5,
+  });
+  const transaction = await Transaction.create({
+    customer: fixtures.customer._id,
+    purchase: purchase._id,
+    product: product._id,
+    vendor: fixtures.vendor._id,
+    provider: "paystack",
+    providerReference: "PFL-COMMISSION-RETRY",
+    amount: 1000000,
+    currency: "NGN",
+    status: "success",
+    verifiedAt,
+  });
+  const sale = await AttributedSale.create({
+    purchase: purchase._id,
+    transaction: transaction._id,
+    affiliate: fixtures.main._id,
+    customer: fixtures.customer._id,
+    directRole: "main_affiliate",
+    mainAffiliate: fixtures.main._id,
+    amount: 10000,
+    currency: "NGN",
+    status: "successful",
+    verifiedAt,
+  });
+  const initial = await calculateAttributedSaleCommissions({
+    attributedSaleId: sale._id,
+  });
+  assert.equal(initial.created, 3);
+  await CommissionLedger.deleteOne({
+    attributedSale: sale._id,
+    beneficiaryRole: "platform",
+  });
+
+  const retriedSale = await createOrFindAttributedSale({
+    purchase,
+    transaction,
+    verifiedAt,
+  });
+
+  assert.equal(String(retriedSale._id), String(sale._id));
+  assert.equal(
+    await CommissionLedger.countDocuments({ attributedSale: sale._id }),
+    3
+  );
 });
 
 test("unverified purchase creates no commission", async () => {
